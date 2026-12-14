@@ -12,6 +12,8 @@ name: Benchmark
 #   latest `main` history but never update it.
 # - The first run (no cached history yet) simply records a baseline.
 # - Regressions are reported in the job summary and never fail the job.
+# - GitHub evicts caches unused for 7 days, so history restarts from a new
+#   baseline after a long quiet period.
 #
 # To publish charts later, create a `gh-pages` branch, grant
 # `contents: write` on push events, and switch to `auto-push: true` with
@@ -29,7 +31,9 @@ permissions:
 
 concurrency:
   group: benchmark-${{ github.ref }}
-  cancel-in-progress: true
+  # Cancel superseded pull request runs only: a cancelled `main` run would
+  # never save its history entry.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   benchmark:
@@ -51,7 +55,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ./benchmark-cache
-          key: benchmark-${{ runner.os }}-${{ github.run_id }}
+          key: benchmark-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             benchmark-${{ runner.os }}-
 
@@ -60,6 +64,9 @@ jobs:
         with:
           name: Rust benchmarks
           tool: 'cargo'
+          # Read-only use: on workflow_dispatch the event payload has no commit,
+          # so the action looks it up through the API with this token.
+          github-token: ${{ secrets.GITHUB_TOKEN }}
           output-file-path: output.txt
           external-data-json-path: ./benchmark-cache/benchmark-data.json
           auto-push: false
@@ -74,4 +81,5 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ./benchmark-cache
-          key: benchmark-${{ runner.os }}-${{ github.run_id }}
+          # Cache keys are immutable; include the attempt so a re-run can save.
+          key: benchmark-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}

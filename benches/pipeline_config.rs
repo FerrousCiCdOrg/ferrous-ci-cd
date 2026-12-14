@@ -46,6 +46,8 @@ fn sample_config(stages: usize, jobs_per_stage: usize) -> PipelineConfig {
 
 fn bench_validate(c: &mut Criterion) {
     let config = sample_config(5, 10);
+    // Measure the full success path, not an early validation error.
+    config.validate().expect("sample config is valid");
     c.bench_function("pipeline_config_validate_5x10", |b| {
         b.iter(|| black_box(&config).validate())
     });
