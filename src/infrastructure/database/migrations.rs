@@ -154,9 +154,11 @@ async fn run_under_lock<C: Migrate>(
         .await
         .map_err(|e| migrate_error(backend, e))?;
     check_not_ahead(&before, target)?;
-    // `migrator` already holds only the migrations up to `target`.
+    // `migrator` already holds only the migrations up to `target`; passing
+    // `target` again keeps the bound explicit. `skip = false` applies the
+    // migrations instead of only recording them.
     migrator
-        .run_direct(None, conn, false)
+        .run_direct(target, conn, false)
         .await
         .map_err(|e| migrate_error(backend, e))?;
     let after = applied_versions(conn, &migrator.table_name)
@@ -200,8 +202,15 @@ async fn migrator_up_to(base: &Migrator, target: Option<i64>) -> Result<Migrator
             context: "failed to build the migration set for the requested target".to_string(),
             source: Box::new(e),
         })?;
+    // Keep every setting of `base` (from `migrate!` and `sqlx.toml`), not just
+    // its migrations: a migrator built with `Migrator::new` starts from the
+    // defaults, which would silently use another migrations table or skip
+    // configured schemas.
     migrator.set_locking(base.locking);
+    migrator.set_ignore_missing(base.ignore_missing);
+    migrator.no_tx = base.no_tx;
     migrator.table_name.clone_from(&base.table_name);
+    migrator.create_schemas.clone_from(&base.create_schemas);
     Ok(migrator)
 }
 
@@ -556,6 +565,25 @@ mod tests {
         assert!(matches!(err, Error::Validation(_)), "{err:?}");
         assert!(!conn.events.iter().any(|e| e.starts_with("apply")));
         assert_eq!(conn.events.last().map(String::as_str), Some("unlock"));
+    }
+
+    #[tokio::test]
+    async fn migrator_up_to_keeps_the_base_settings() {
+        let mut base = Migrator::with_migrations(SQLITE_MIGRATOR.iter().cloned().collect());
+        base.dangerous_set_table_name("custom_migrations");
+        base.create_schema("custom_schema");
+        base.set_ignore_missing(true);
+        base.set_locking(false);
+        base.no_tx = true;
+
+        let latest = base.iter().map(|m| m.version).max().unwrap();
+        let migrator = migrator_up_to(&base, Some(latest)).await.unwrap();
+
+        assert_eq!(migrator.table_name, "custom_migrations");
+        assert_eq!(migrator.create_schemas.as_ref(), ["custom_schema"]);
+        assert!(migrator.ignore_missing);
+        assert!(!migrator.locking);
+        assert!(migrator.no_tx);
     }
 
     #[tokio::test]
