@@ -389,3 +389,131 @@ fn the_format_is_taken_from_the_file_extension() {
     assert!(PipelineFormat::from_path(Path::new("pipeline.ini")).is_err());
     assert!(PipelineFormat::from_path(Path::new("pipeline")).is_err());
 }
+
+#[test]
+fn a_cycle_is_reported_with_its_path() {
+    let yaml = r#"
+triggers:
+  - type: Manual
+stages:
+  - name: build
+    jobs:
+      - name: a
+        commands: ["true"]
+        needs: ["c"]
+      - name: b
+        commands: ["true"]
+        needs: ["a"]
+      - name: c
+        commands: ["true"]
+        needs: ["b"]
+"#;
+
+    let error = pipeline_source::from_str(yaml, PipelineFormat::Yaml)
+        .expect_err("a dependency cycle should be rejected");
+
+    assert!(
+        error.to_string().contains("a -> c -> b -> a"),
+        "the cycle should be spelled out: {error}"
+    );
+}
+
+#[test]
+fn a_shared_dependency_is_not_mistaken_for_a_cycle() {
+    // A diamond: `d` reaches `a` twice, through `b` and through `c`.
+    let yaml = r#"
+triggers:
+  - type: Manual
+stages:
+  - name: build
+    jobs:
+      - name: a
+        commands: ["true"]
+      - name: b
+        commands: ["true"]
+        needs: ["a"]
+      - name: c
+        commands: ["true"]
+        needs: ["a"]
+      - name: d
+        commands: ["true"]
+        needs: ["b", "c"]
+"#;
+
+    pipeline_source::from_str(yaml, PipelineFormat::Yaml).expect("a diamond is acyclic");
+}
+
+#[test]
+fn a_long_dependency_chain_does_not_exhaust_the_stack() {
+    use ferrous_ci_cd::domain::value_objects::pipeline_config::{Job, Stage};
+
+    // Deep enough to overflow a recursive walk on a 2 MiB test thread.
+    const DEPTH: usize = 200_000;
+
+    let jobs = (0..DEPTH)
+        .map(|index| {
+            let mut job = Job::new(format!("job-{index}"));
+            job.commands.push("true".to_owned());
+            // Each job needs the one declared after it, so a walk that starts
+            // from the first job has to descend the whole chain at once.
+            if index + 1 < DEPTH {
+                job.needs.push(format!("job-{}", index + 1));
+            }
+            job
+        })
+        .collect();
+    let config = PipelineConfig::new(
+        vec![Stage::new("chain".to_owned(), jobs)],
+        vec![Trigger::Manual],
+    );
+
+    config.validate().expect("a long acyclic chain is valid");
+}
+
+#[test]
+fn a_duplicated_stage_name_is_rejected() {
+    let yaml = r#"
+triggers:
+  - type: Manual
+stages:
+  - name: build
+    jobs:
+      - name: compile
+        commands: ["cargo build"]
+  - name: build
+    jobs:
+      - name: test
+        commands: ["cargo test"]
+"#;
+
+    let error = pipeline_source::from_str(yaml, PipelineFormat::Yaml)
+        .expect_err("a duplicated stage name should be rejected");
+
+    assert!(
+        error.to_string().contains("Duplicate stage name"),
+        "unhelpful message: {error}"
+    );
+}
+
+#[test]
+fn a_misspelled_trigger_key_is_rejected_rather_than_ignored() {
+    let yaml = r#"
+triggers:
+  - type: Push
+    branches: [main]
+    brnaches: [develop]
+stages:
+  - name: build
+    jobs:
+      - name: compile
+        commands: ["cargo build"]
+"#;
+
+    let error = pipeline_source::from_str(yaml, PipelineFormat::Yaml)
+        .expect_err("an unknown trigger key should be rejected");
+
+    assert!(
+        error.to_string().contains("brnaches"),
+        "unhelpful message: {error}"
+    );
+}

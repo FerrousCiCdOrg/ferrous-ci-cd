@@ -4,9 +4,10 @@
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use ferrous_ci_cd::domain::PipelineConfig;
 use ferrous_ci_cd::infrastructure::pipeline_source::{self, PipelineFormat};
 use ferrous_ci_cd::{init, Config};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tracing::info;
 
 /// Ferrous CI/CD - A modern CI/CD system built with Rust
@@ -215,7 +216,12 @@ async fn main() -> Result<()> {
     // A pipeline definition is an ordinary file. Reading one needs no server
     // configuration, so this subcommand is dispatched before the config is loaded.
     let command = match cli.command {
-        Some(Commands::Pipeline { command }) => return handle_pipeline_command(&command),
+        Some(Commands::Pipeline { command }) => {
+            // Loading reads the file synchronously; keep it off the async workers.
+            return tokio::task::spawn_blocking(move || handle_pipeline_command(&command))
+                .await
+                .context("the pipeline command panicked")?;
+        }
         other => other,
     };
 
@@ -245,10 +251,16 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Load and validate a pipeline definition, naming the file in any error
+fn load_pipeline(file: &Path) -> Result<PipelineConfig> {
+    pipeline_source::from_path(file)
+        .with_context(|| format!("failed to load pipeline definition '{}'", file.display()))
+}
+
 fn handle_pipeline_command(command: &PipelineCommands) -> Result<()> {
     match command {
         PipelineCommands::Validate { file } => {
-            let config = pipeline_source::from_path(file)?;
+            let config = load_pipeline(file)?;
             let jobs: usize = config.stages.iter().map(|stage| stage.jobs.len()).sum();
 
             println!(
@@ -261,8 +273,10 @@ fn handle_pipeline_command(command: &PipelineCommands) -> Result<()> {
             );
         }
         PipelineCommands::Emit { file, format } => {
-            let config = pipeline_source::from_path(file)?;
-            println!("{}", pipeline_source::to_string(&config, (*format).into())?);
+            let config = load_pipeline(file)?;
+            let emitted = pipeline_source::to_string(&config, (*format).into())?;
+            // YAML already ends with a newline and JSON does not; end with exactly one.
+            println!("{}", emitted.trim_end_matches('\n'));
         }
     }
 
