@@ -59,8 +59,8 @@ jobs:
     # (Settings > Secrets and variables > Actions) to enable Codecov uploads.
     # Without it (including fork PRs, which get no secrets) the upload step is
     # skipped and the report is only kept as the coverage-report artifact.
-    env:
-      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+    # The token is passed only to the steps that need it, never job-wide, so
+    # build scripts and tests run by tarpaulin cannot read it.
     steps:
       - name: Checkout code
         uses: actions/checkout@v5
@@ -81,8 +81,19 @@ jobs:
           path: cobertura.xml
           if-no-files-found: error
 
+      - name: Check for Codecov token
+        id: codecov
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+        run: |
+          if [ -n "$CODECOV_TOKEN" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Upload coverage to Codecov
-        if: env.CODECOV_TOKEN != ''
+        if: steps.codecov.outputs.available == 'true'
         uses: codecov/codecov-action@v5
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
