@@ -1,7 +1,7 @@
 //! Pipeline Configuration value object
 
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// The pipeline definition format version assumed when a definition omits one
 pub const DEFAULT_VERSION: &str = "1.0";
@@ -28,8 +28,8 @@ pub struct PipelineConfig {
     pub triggers: Vec<Trigger>,
 
     /// Global environment variables
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub environment: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub environment: BTreeMap<String, String>,
 
     /// Notification settings
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -72,8 +72,8 @@ pub struct Job {
     pub commands: Vec<String>,
 
     /// Environment variables
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub environment: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub environment: BTreeMap<String, String>,
 
     /// Working directory
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -229,7 +229,7 @@ impl PipelineConfig {
             version: DEFAULT_VERSION.to_string(),
             stages,
             triggers,
-            environment: HashMap::new(),
+            environment: BTreeMap::new(),
             notifications: None,
         }
     }
@@ -517,7 +517,7 @@ impl Job {
             name,
             image: None,
             commands: Vec::new(),
-            environment: HashMap::new(),
+            environment: BTreeMap::new(),
             working_directory: None,
             timeout: None,
             retry: None,
@@ -565,7 +565,7 @@ impl Default for PipelineConfig {
             version: DEFAULT_VERSION.to_string(),
             stages: Vec::new(),
             triggers: Vec::new(),
-            environment: HashMap::new(),
+            environment: BTreeMap::new(),
             notifications: None,
         }
     }

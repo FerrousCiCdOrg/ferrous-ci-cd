@@ -49,7 +49,7 @@ pub struct PipelineConfig {
     pub version: String,
     pub stages: Vec<Stage>,
     pub triggers: Vec<Trigger>,
-    pub environment: HashMap<String, String>,
+    pub environment: BTreeMap<String, String>,
     pub notifications: Option<NotificationConfig>,
 }
 ```
@@ -60,6 +60,10 @@ stage sets `parallel`, and a job may declare `needs` to wait for other jobs.
 Every field except a stage's and a job's `name` may be omitted; omitted fields
 take their default. Unknown fields are rejected rather than ignored, so a
 misspelled key is reported instead of silently doing nothing.
+
+Environment maps (the pipeline's and each job's) are ordered by key, so
+serializing the same IR always produces the same bytes. A committed definition
+emitted by the SDK diffs cleanly, and a hash of the serialized IR is stable.
 
 ### Job names
 
