@@ -3,13 +3,14 @@
 //!
 //! ```text
 //! YAML  ─┐
-//! TOML  ─┼─→  PipelineConfig (IR)  ─→  engine / TUI / web UI
+//! TOML  ─┤
+//! JSON  ─┼─→  PipelineConfig (IR)  ─→  engine / TUI / web UI
 //! Rust  ─┘         ^ serde-serializable
 //!  SDK
 //! ```
 //!
 //! These tests are the architecture's assertion: the same pipeline written
-//! three ways produces the same `PipelineConfig`, and every front-end enforces
+//! four ways produces the same `PipelineConfig`, and every front-end enforces
 //! the same rules on the way in.
 
 use ferrous_ci_cd::domain::pipeline_dsl::{job, pipeline, stage};
@@ -84,6 +85,11 @@ commands = ["cargo clippy -- -D warnings"]
 needs = ["compile"]
 "#;
 
+const JSON_PIPELINE: &str = include_str!("fixtures/pipeline.json");
+
+/// Many environment variables at pipeline and job level, in no particular order.
+const ENVIRONMENT_FIXTURE: &str = "tests/fixtures/environment.yaml";
+
 /// The same pipeline, written with the typed Rust front-end.
 fn dsl_pipeline() -> ferrous_ci_cd::Result<PipelineConfig> {
     let compile = job("compile")
@@ -103,14 +109,17 @@ fn dsl_pipeline() -> ferrous_ci_cd::Result<PipelineConfig> {
 }
 
 #[test]
-fn yaml_toml_and_the_rust_dsl_produce_the_same_ir() {
+fn yaml_toml_json_and_the_rust_dsl_produce_the_same_ir() {
     let from_yaml = pipeline_source::from_str(YAML_PIPELINE, PipelineFormat::Yaml)
         .expect("the YAML pipeline should load");
     let from_toml = pipeline_source::from_str(TOML_PIPELINE, PipelineFormat::Toml)
         .expect("the TOML pipeline should load");
+    let from_json = pipeline_source::from_str(JSON_PIPELINE, PipelineFormat::Json)
+        .expect("the JSON pipeline should load");
     let from_dsl = dsl_pipeline().expect("the Rust pipeline should build");
 
     assert_eq!(from_yaml, from_toml, "YAML and TOML disagree");
+    assert_eq!(from_yaml, from_json, "YAML and JSON disagree");
     assert_eq!(
         from_yaml, from_dsl,
         "the text front-ends and the DSL disagree"
@@ -337,6 +346,23 @@ fn the_ir_survives_a_round_trip_through_every_writable_format() {
             .unwrap_or_else(|error| panic!("{format} should parse back: {error}"));
 
         assert_eq!(original, parsed, "{format} round-trip lost information");
+    }
+}
+
+#[test]
+fn emitting_the_same_definition_twice_gives_the_same_bytes() {
+    // Two separate loads build two separate maps, so an unordered map would
+    // be free to iterate them differently.
+    let first = pipeline_source::from_path(ENVIRONMENT_FIXTURE).expect("the fixture should load");
+    let second = pipeline_source::from_path(ENVIRONMENT_FIXTURE).expect("the fixture should load");
+
+    for format in [PipelineFormat::Json, PipelineFormat::Yaml] {
+        let one = pipeline_source::to_string(&first, format)
+            .unwrap_or_else(|error| panic!("{format} should serialize: {error}"));
+        let two = pipeline_source::to_string(&second, format)
+            .unwrap_or_else(|error| panic!("{format} should serialize: {error}"));
+
+        assert_eq!(one, two, "{format} output is not deterministic");
     }
 }
 

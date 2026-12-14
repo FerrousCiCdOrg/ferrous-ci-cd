@@ -10,7 +10,8 @@ see that.
 
 ```
 YAML  ─┐
-TOML  ─┼─→  PipelineConfig (IR)  ─→  engine / TUI / web UI
+TOML  ─┤
+JSON  ─┼─→  PipelineConfig (IR)  ─→  engine / TUI / web UI
 Rust  ─┘         ^ serde-serializable
  SDK
 ```
@@ -158,8 +159,10 @@ ferrous-ci-cd pipeline emit examples/pipeline.yaml --format json > pipeline.json
 A new notation implements exactly one thing: text (or anything else) in,
 `PipelineConfig` out. It must call `PipelineConfig::validate` before returning,
 and it must not extend the IR with anything the other front-ends cannot express.
-`tests/pipeline_frontend_tests.rs` asserts that the existing front-ends agree;
-a new one belongs in that comparison.
+`tests/pipeline_frontend_tests.rs` asserts that the existing front-ends (YAML,
+TOML, JSON and the Rust SDK) agree; a new one belongs in that comparison. The
+same file and `tests/pipeline_cli_tests.rs` assert that emitting a definition
+twice gives the same bytes.
 
 ## Version Information
 

@@ -81,3 +81,21 @@ fn emit_yaml_prints_only_the_ir_on_stdout() {
 
     assert_eq!(emitted, expected);
 }
+
+#[test]
+fn emitting_twice_prints_the_same_bytes() {
+    let source = manifest_path("tests/fixtures/environment.yaml");
+    let source = source.to_str().expect("the path should be UTF-8");
+
+    for format in ["json", "yaml"] {
+        let args = ["pipeline", "emit", source, "--format", format];
+        let first = run(&args);
+        let second = run(&args);
+
+        assert_eq!(
+            stdout(&first),
+            stdout(&second),
+            "`pipeline emit --format {format}` is not deterministic"
+        );
+    }
+}
