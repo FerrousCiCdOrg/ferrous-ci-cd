@@ -1,10 +1,35 @@
 name: Benchmark
 
+# Runs the criterion benchmarks in `benches/` and tracks them with
+# benchmark-action/github-action-benchmark.
+#
+# History is kept in the GitHub Actions cache (`external-data-json-path`)
+# rather than on a `gh-pages` branch, which this repository does not have.
+# Consequences:
+# - Nothing is pushed and no comments are posted, so the job only needs read
+#   access and works on pull requests from forks.
+# - Only pushes to `main` save new history; pull requests compare against the
+#   latest `main` history but never update it.
+# - The first run (no cached history yet) simply records a baseline.
+# - Regressions are reported in the job summary and never fail the job.
+#
+# To publish charts later, create a `gh-pages` branch, grant
+# `contents: write` on push events, and switch to `auto-push: true` with
+# `gh-pages-branch` instead of `external-data-json-path`.
+
 on:
   push:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmark-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   benchmark:
@@ -18,16 +43,35 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Run benchmarks
-        run: cargo bench --no-fail-fast
+        run: |
+          set -o pipefail
+          cargo bench --bench pipeline_config -- --output-format bencher | tee output.txt
 
-      - name: Store benchmark result
+      - name: Restore benchmark history
+        uses: actions/cache/restore@v4
+        with:
+          path: ./benchmark-cache
+          key: benchmark-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: |
+            benchmark-${{ runner.os }}-
+
+      - name: Compare with benchmark history
         uses: benchmark-action/github-action-benchmark@v1
         with:
+          name: Rust benchmarks
           tool: 'cargo'
-          output-file-path: target/criterion/report/index.html
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          auto-push: true
+          output-file-path: output.txt
+          external-data-json-path: ./benchmark-cache/benchmark-data.json
+          auto-push: false
+          save-data-file: true
           alert-threshold: '200%'
-          comment-on-alert: true
+          comment-on-alert: false
           fail-on-alert: false
+          summary-always: true
 
+      - name: Save benchmark history
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: ./benchmark-cache
+          key: benchmark-${{ runner.os }}-${{ github.run_id }}
