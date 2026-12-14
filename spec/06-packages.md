@@ -224,7 +224,7 @@ Axumの基盤となるHTTPライブラリです。直接使用することは少
 
 ### sqlx
 
-**Version**: 0.8  
+**Version**: 0.9  
 **Purpose**: Async SQL database access
 
 **Features**:
@@ -241,9 +241,10 @@ Axumの基盤となるHTTPライブラリです。直接使用することは少
 **Configuration**:
 ```toml
 sqlx = { 
-    version = "0.8", 
+    version = "0.9", 
     features = [
-        "runtime-tokio-rustls",
+        "runtime-tokio",
+        "tls-rustls",
         "postgres",
         "sqlite",
         "migrate",
@@ -254,7 +255,8 @@ sqlx = {
 ```
 
 **Feature Descriptions**:
-- `runtime-tokio-rustls`: TokioランタイムとTLSサポート
+- `runtime-tokio`: Tokioランタイム
+- `tls-rustls`: rustls（ring バックエンド、webpki ルート証明書）による TLS サポート
 - `postgres`: PostgreSQLサポート
 - `sqlite`: SQLiteサポート
 - `migrate`: マイグレーション機能
@@ -263,7 +265,7 @@ sqlx = {
 
 ### diesel
 
-**Version**: 2.3  
+**Version**: 2.4  
 **Purpose**: Type-safe SQL query builder (optional)
 
 **Usage Locations**:
@@ -273,7 +275,7 @@ sqlx = {
 **Configuration**:
 ```toml
 diesel = { 
-    version = "2.3", 
+    version = "2.4", 
     features = ["postgres", "sqlite", "chrono", "uuid"] 
 }
 ```
@@ -484,10 +486,9 @@ prometheus = { version = "0.14", features = ["process"] }
 - ビルド実行のトレーシング
 - パフォーマンス分析
 
-### opentelemetry-jaeger
-
-**Version**: 0.22  
-**Purpose**: Sending tracing data to Jaeger (planned)
+`opentelemetry-jaeger` was removed in #120: it is deprecated and unmaintained,
+and nothing used it. Exporting traces to Jaeger, if added later, should use an
+OTLP exporter (`opentelemetry-otlp`), which Jaeger accepts natively.
 
 ## テスト
 
