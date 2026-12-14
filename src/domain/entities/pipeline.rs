@@ -296,7 +296,7 @@ mod tests {
         let config = PipelineConfig::new(vec![], vec![]);
 
         // Empty name should fail validation
-        let pipeline = Pipeline::new(project_id.clone(), "".to_string(), config.clone());
+        let pipeline = Pipeline::new(project_id.clone(), String::new(), config.clone());
         assert!(pipeline.validate().is_err());
 
         // Very long name should fail validation

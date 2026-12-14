@@ -194,8 +194,10 @@ mod tests {
             "main".to_string(),
         );
 
-        let mut settings = ProjectSettings::default();
-        settings.max_concurrent_builds = 10;
+        let settings = ProjectSettings {
+            max_concurrent_builds: 10,
+            ..ProjectSettings::default()
+        };
 
         project.update_settings(settings);
         assert_eq!(project.settings.max_concurrent_builds, 10);

@@ -258,12 +258,12 @@ async fn test_concurrent_builds() {
 
     // Create and start multiple builds concurrently
     let mut handles = Vec::new();
-    for i in 0..3 {
+    for (i, agent) in agents.iter().enumerate() {
         let build_service = fixture.build_service.clone();
         let agent_service = fixture.agent_service.clone();
         let pipeline_id = pipeline.id().clone();
         let project_id = project.id().clone();
-        let agent_id = agents[i].id().clone();
+        let agent_id = agent.id().clone();
 
         let handle = tokio::spawn(async move {
             let build = build_service

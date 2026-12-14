@@ -67,7 +67,7 @@ async fn test_agent_job_assignment() {
             .agent_service
             .assign_job(agent.id())
             .await
-            .expect(&format!("Failed to assign job {}", i));
+            .unwrap_or_else(|_| panic!("Failed to assign job {i}"));
     }
 
     // Agent should be busy now
