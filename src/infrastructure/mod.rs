@@ -1,8 +1,7 @@
 //! Infrastructure layer - External implementations
 
-pub mod repositories;
+pub mod database;
 pub mod git;
 pub mod pipeline_source;
+pub mod repositories;
 pub mod storage;
-pub mod database;
-

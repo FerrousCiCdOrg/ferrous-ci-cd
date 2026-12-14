@@ -1,6 +1,6 @@
 //! Typed builder for a whole [`PipelineConfig`].
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::marker::PhantomData;
 
 use super::stage::StageSpec;
@@ -21,7 +21,7 @@ pub struct PipelineSpec<S: BuilderState = Incomplete> {
     version: String,
     stages: Vec<Stage>,
     triggers: Vec<Trigger>,
-    environment: HashMap<String, String>,
+    environment: BTreeMap<String, String>,
     notifications: Option<NotificationConfig>,
     state: PhantomData<S>,
 }
@@ -40,7 +40,7 @@ impl PipelineSpec<Incomplete> {
             version: DEFAULT_VERSION.to_owned(),
             stages: Vec::new(),
             triggers: Vec::new(),
-            environment: HashMap::new(),
+            environment: BTreeMap::new(),
             notifications: None,
             state: PhantomData,
         }

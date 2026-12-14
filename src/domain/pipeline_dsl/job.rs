@@ -1,7 +1,5 @@
 //! Typed builder for a single [`Job`].
 
-use std::collections::HashMap;
-
 use crate::domain::value_objects::pipeline_config::{
     ArtifactConfig, CacheConfig, Job, WhenCondition,
 };
@@ -137,11 +135,11 @@ impl JobSpec {
         K: Into<String>,
         V: Into<String>,
     {
-        let entries: HashMap<String, String> = variables
-            .into_iter()
-            .map(|(key, value)| (key.into(), value.into()))
-            .collect();
-        self.inner.environment.extend(entries);
+        self.inner.environment.extend(
+            variables
+                .into_iter()
+                .map(|(key, value)| (key.into(), value.into())),
+        );
         self
     }
 

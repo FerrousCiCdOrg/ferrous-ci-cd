@@ -10,7 +10,8 @@ see that.
 
 ```
 YAML  ─┐
-TOML  ─┼─→  PipelineConfig (IR)  ─→  engine / TUI / web UI
+TOML  ─┤
+JSON  ─┼─→  PipelineConfig (IR)  ─→  engine / TUI / web UI
 Rust  ─┘         ^ serde-serializable
  SDK
 ```
@@ -49,7 +50,7 @@ pub struct PipelineConfig {
     pub version: String,
     pub stages: Vec<Stage>,
     pub triggers: Vec<Trigger>,
-    pub environment: HashMap<String, String>,
+    pub environment: BTreeMap<String, String>,
     pub notifications: Option<NotificationConfig>,
 }
 ```
@@ -60,6 +61,10 @@ stage sets `parallel`, and a job may declare `needs` to wait for other jobs.
 Every field except a stage's and a job's `name` may be omitted; omitted fields
 take their default. Unknown fields are rejected rather than ignored, so a
 misspelled key is reported instead of silently doing nothing.
+
+Environment maps (the pipeline's and each job's) are ordered by key, so
+serializing the same IR always produces the same bytes. A committed definition
+emitted by the SDK diffs cleanly, and a hash of the serialized IR is stable.
 
 ### Job names
 
@@ -141,15 +146,23 @@ ferrous-ci-cd pipeline validate examples/pipeline.yaml
 ferrous-ci-cd pipeline emit examples/pipeline.toml --format yaml
 ```
 
-`emit` prints the canonical IR, so it also converts between notations.
+`emit` prints the canonical IR, so it also converts between notations. Its
+stdout holds the serialized IR and nothing else; logs and diagnostics go to
+stderr, so the output can be redirected or piped as pure YAML or JSON:
+
+```sh
+ferrous-ci-cd pipeline emit examples/pipeline.yaml --format json > pipeline.json
+```
 
 ## Adding a front-end
 
 A new notation implements exactly one thing: text (or anything else) in,
 `PipelineConfig` out. It must call `PipelineConfig::validate` before returning,
 and it must not extend the IR with anything the other front-ends cannot express.
-`tests/pipeline_frontend_tests.rs` asserts that the existing front-ends agree;
-a new one belongs in that comparison.
+`tests/pipeline_frontend_tests.rs` asserts that the existing front-ends (YAML,
+TOML, JSON and the Rust SDK) agree; a new one belongs in that comparison. The
+same file and `tests/pipeline_cli_tests.rs` assert that emitting a definition
+twice gives the same bytes.
 
 ## Version Information
 
