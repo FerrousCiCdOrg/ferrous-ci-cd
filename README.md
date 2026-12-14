@@ -226,6 +226,9 @@ ferrous-ci-cd pipeline validate examples/pipeline.yaml
 
 # Print the canonical representation (also converts between notations)
 ferrous-ci-cd pipeline emit examples/pipeline.toml --format yaml
+
+# stdout holds only the IR (logs go to stderr), so it can be redirected
+ferrous-ci-cd pipeline emit examples/pipeline.yaml --format json > pipeline.json
 ```
 
 See [the pipeline definition specification](spec/07-pipeline-definition.md) for

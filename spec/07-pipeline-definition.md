@@ -145,7 +145,13 @@ ferrous-ci-cd pipeline validate examples/pipeline.yaml
 ferrous-ci-cd pipeline emit examples/pipeline.toml --format yaml
 ```
 
-`emit` prints the canonical IR, so it also converts between notations.
+`emit` prints the canonical IR, so it also converts between notations. Its
+stdout holds the serialized IR and nothing else; logs and diagnostics go to
+stderr, so the output can be redirected or piped as pure YAML or JSON:
+
+```sh
+ferrous-ci-cd pipeline emit examples/pipeline.yaml --format json > pipeline.json
+```
 
 ## Adding a front-end
 
