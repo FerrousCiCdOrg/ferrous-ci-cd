@@ -1,13 +1,9 @@
 # cargo-audit configuration.
 # Every ignored advisory must state why it cannot be fixed and why it does not
-# affect this project. Revisit each entry whenever dependencies change.
+# affect this project, and carry a review date. Revisit each entry whenever
+# dependencies change.
 
 [advisories]
-ignore = [
-    # RUSTSEC-2023-0071 (rsa 0.9.x, Marvin attack timing side channel).
-    # No patched rsa release exists. rsa is only present in Cargo.lock through
-    # sqlx-mysql, an optional sqlx backend that this project does not enable
-    # (sqlx is built with the "postgres" and "sqlite" features only), so it is
-    # never compiled: `cargo tree -i rsa --target all -e all` prints nothing.
-    "RUSTSEC-2023-0071",
-]
+# No advisories are ignored. RUSTSEC-2023-0071 (rsa) was removed in #120:
+# sqlx 0.9 no longer pulls rsa into Cargo.lock.
+ignore = []

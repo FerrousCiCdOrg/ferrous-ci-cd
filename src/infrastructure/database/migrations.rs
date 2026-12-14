@@ -150,15 +150,16 @@ async fn run_under_lock<C: Migrate>(
     target: Option<i64>,
     backend: &str,
 ) -> Result<MigrationReport> {
-    let before = applied_versions(conn)
+    let before = applied_versions(conn, &migrator.table_name)
         .await
         .map_err(|e| migrate_error(backend, e))?;
     check_not_ahead(&before, target)?;
+    // `migrator` already holds only the migrations up to `target`.
     migrator
-        .run_direct(conn)
+        .run_direct(None, conn, false)
         .await
         .map_err(|e| migrate_error(backend, e))?;
-    let after = applied_versions(conn)
+    let after = applied_versions(conn, &migrator.table_name)
         .await
         .map_err(|e| migrate_error(backend, e))?;
     Ok(report(&before, after))
@@ -200,19 +201,21 @@ async fn migrator_up_to(base: &Migrator, target: Option<i64>) -> Result<Migrator
             source: Box::new(e),
         })?;
     migrator.set_locking(base.locking);
+    migrator.table_name.clone_from(&base.table_name);
     Ok(migrator)
 }
 
 /// Returns the successfully applied versions in ascending order.
 ///
-/// Creates `_sqlx_migrations` when missing, so it must be called while the
-/// migration lock is held.
+/// Creates the migrations table (`table_name`) when missing, so it must be
+/// called while the migration lock is held.
 async fn applied_versions<C: Migrate + ?Sized>(
     conn: &mut C,
+    table_name: &str,
 ) -> std::result::Result<Vec<i64>, MigrateError> {
-    conn.ensure_migrations_table().await?;
+    conn.ensure_migrations_table(table_name).await?;
     let mut versions: Vec<i64> = conn
-        .list_applied_migrations()
+        .list_applied_migrations(table_name)
         .await?
         .into_iter()
         .map(|m| m.version)
@@ -427,15 +430,21 @@ mod tests {
         Pin<Box<dyn Future<Output = std::result::Result<T, MigrateError>> + Send + 'a>>;
 
     impl Migrate for RecordingConn {
-        fn ensure_migrations_table(&mut self) -> Fut<'_, ()> {
+        fn create_schema_if_not_exists<'e>(&'e mut self, _schema_name: &'e str) -> Fut<'e, ()> {
+            unreachable!("the migrators create no schemas")
+        }
+        fn ensure_migrations_table<'e>(&'e mut self, _table_name: &'e str) -> Fut<'e, ()> {
             self.events.push("ensure".into());
             Box::pin(async { Ok(()) })
         }
-        fn dirty_version(&mut self) -> Fut<'_, Option<i64>> {
+        fn dirty_version<'e>(&'e mut self, _table_name: &'e str) -> Fut<'e, Option<i64>> {
             self.events.push("dirty".into());
             Box::pin(async { Ok(None) })
         }
-        fn list_applied_migrations(&mut self) -> Fut<'_, Vec<sqlx::migrate::AppliedMigration>> {
+        fn list_applied_migrations<'e>(
+            &'e mut self,
+            _table_name: &'e str,
+        ) -> Fut<'e, Vec<sqlx::migrate::AppliedMigration>> {
             self.events.push("list".into());
             let applied = self.applied.clone();
             Box::pin(async move { Ok(applied) })
@@ -448,10 +457,11 @@ mod tests {
             self.events.push("unlock".into());
             Box::pin(async { Ok(()) })
         }
-        fn apply<'e: 'm, 'm>(
+        fn apply<'e>(
             &'e mut self,
-            migration: &'m Migration,
-        ) -> Fut<'m, std::time::Duration> {
+            _table_name: &'e str,
+            migration: &'e Migration,
+        ) -> Fut<'e, std::time::Duration> {
             self.events.push(format!("apply:{}", migration.version));
             if self.fail_apply {
                 return Box::pin(async { Err(MigrateError::Execute(sqlx::Error::PoolClosed)) });
@@ -462,10 +472,11 @@ mod tests {
             });
             Box::pin(async { Ok(std::time::Duration::ZERO) })
         }
-        fn revert<'e: 'm, 'm>(
+        fn revert<'e>(
             &'e mut self,
-            _migration: &'m Migration,
-        ) -> Fut<'m, std::time::Duration> {
+            _table_name: &'e str,
+            _migration: &'e Migration,
+        ) -> Fut<'e, std::time::Duration> {
             unreachable!("migrations are never reverted")
         }
     }
