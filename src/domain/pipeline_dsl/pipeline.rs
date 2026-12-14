@@ -6,11 +6,8 @@ use std::marker::PhantomData;
 use super::stage::StageSpec;
 use super::state::{BuilderState, Incomplete, Ready};
 use crate::domain::value_objects::pipeline_config::{
-    NotificationConfig, PipelineConfig, Stage, Trigger,
+    NotificationConfig, PipelineConfig, Stage, Trigger, DEFAULT_VERSION,
 };
-
-/// The pipeline definition format version this builder emits.
-const DEFAULT_VERSION: &str = "1.0";
 
 /// A pipeline under construction.
 ///
@@ -72,7 +69,9 @@ impl PipelineSpec<Ready> {
     /// Lower the builder into the intermediate representation and validate it.
     ///
     /// The type system has already ruled out empty stages, empty pipelines and
-    /// unresolvable `needs` references. This runs the same
+    /// misspelled `needs` references. It cannot see whether a job passed to
+    /// [`super::JobSpec::needs`] was also added to the pipeline; that, like
+    /// everything else, is checked here. This runs the same
     /// [`PipelineConfig::validate`] every other front-end runs, so the
     /// remaining rules — a job needs a command or an image, the pipeline needs
     /// a trigger, names must be unique — are enforced identically no matter how

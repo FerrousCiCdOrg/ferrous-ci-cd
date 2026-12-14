@@ -110,7 +110,7 @@ pub struct Job {
 
 /// Pipeline trigger
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[serde(tag = "type", deny_unknown_fields)]
 pub enum Trigger {
     /// Trigger on push
     Push {
@@ -439,37 +439,59 @@ enum VisitState {
 }
 
 /// Visit one job and everything it depends on
+///
+/// The walk is iterative, with an explicit stack, so that a long `needs`
+/// chain in a definition read from an untrusted repository cannot exhaust the
+/// thread's call stack.
 fn visit_job<'a>(
-    name: &'a str,
+    root: &'a str,
     dependencies: &HashMap<&'a str, &'a Vec<String>>,
     visits: &mut HashMap<&'a str, VisitState>,
     path: &mut Vec<&'a str>,
 ) -> crate::Result<()> {
-    match visits.get(name) {
-        Some(VisitState::Done) => return Ok(()),
-        Some(VisitState::InProgress) => {
-            let start = path.iter().position(|node| *node == name).unwrap_or(0);
-            let mut cycle: Vec<&str> = path[start..].to_vec();
-            cycle.push(name);
-            return Err(crate::Error::validation(format!(
-                "Circular job dependency detected: {}",
-                cycle.join(" -> ")
-            )));
-        }
-        None => {}
+    if visits.contains_key(root) {
+        return Ok(());
     }
 
-    visits.insert(name, VisitState::InProgress);
-    path.push(name);
+    // Each frame is a job on the current path and the index of the next
+    // dependency of that job still to visit.
+    let mut stack: Vec<(&'a str, usize)> = vec![(root, 0)];
+    visits.insert(root, VisitState::InProgress);
+    path.push(root);
 
-    if let Some(needs) = dependencies.get(name) {
-        for need in *needs {
-            visit_job(need.as_str(), dependencies, visits, path)?;
+    while let Some(frame) = stack.last_mut() {
+        let (name, next) = *frame;
+        let needs = dependencies
+            .get(name)
+            .map_or(&[][..], |needs| needs.as_slice());
+
+        let Some(need) = needs.get(next) else {
+            stack.pop();
+            path.pop();
+            visits.insert(name, VisitState::Done);
+            continue;
+        };
+        frame.1 += 1;
+
+        let need = need.as_str();
+        match visits.get(need) {
+            Some(VisitState::Done) => {}
+            Some(VisitState::InProgress) => {
+                let start = path.iter().position(|node| *node == need).unwrap_or(0);
+                let mut cycle: Vec<&str> = path[start..].to_vec();
+                cycle.push(need);
+                return Err(crate::Error::validation(format!(
+                    "Circular job dependency detected: {}",
+                    cycle.join(" -> ")
+                )));
+            }
+            None => {
+                visits.insert(need, VisitState::InProgress);
+                path.push(need);
+                stack.push((need, 0));
+            }
         }
     }
-
-    path.pop();
-    visits.insert(name, VisitState::Done);
 
     Ok(())
 }

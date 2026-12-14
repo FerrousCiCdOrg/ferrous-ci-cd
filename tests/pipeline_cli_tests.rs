@@ -99,3 +99,28 @@ fn emitting_twice_prints_the_same_bytes() {
         );
     }
 }
+
+#[test]
+fn a_definition_that_fails_to_load_is_named_on_stderr() {
+    let missing = manifest_path("tests/fixtures/does-not-exist.yaml");
+    let missing = missing.to_str().expect("the path should be UTF-8");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_ferrous-ci-cd"))
+        .args(["pipeline", "validate", missing])
+        .output()
+        .expect("the ferrous-ci-cd binary should start");
+
+    assert!(
+        !output.status.success(),
+        "validating a missing file should fail"
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "nothing should reach stdout on failure"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(missing),
+        "the error should name the file:\n{stderr}"
+    );
+}
