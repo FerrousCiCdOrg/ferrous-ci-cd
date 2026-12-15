@@ -333,6 +333,76 @@ impl ExecutionPlan {
         self.jobs.iter().any(|j| !j.selected)
     }
 
+    /// `plan.graph_digest` (spec 08, "Definition and graph identity"):
+    /// `sha256:` of the canonical JSON of the full plan before job selection.
+    ///
+    /// It covers every job (key, name, stage, commands, resolved timeout,
+    /// retry, working directory, declared environment, image, condition and
+    /// predecessor set), the topological order, and the options that change
+    /// what a job does or whether it runs (event, branch, `ignore_image`,
+    /// mode). It excludes the selection, `max_parallel` and reuse, so a
+    /// selected run or a rerun of the same definition has the digest of the
+    /// full run. The JSON is canonical because every field is serialized in
+    /// a fixed order from ordered collections.
+    pub fn graph_digest(&self) -> String {
+        #[derive(Serialize)]
+        struct GraphJob<'a> {
+            key: JobKey,
+            name: &'a str,
+            stage: &'a str,
+            commands: &'a [String],
+            timeout_secs: u64,
+            retry: u32,
+            working_directory: Option<&'a str>,
+            environment: &'a [(String, String)],
+            image: Option<&'a str>,
+            condition: &'a JobCondition,
+            predecessors: &'a BTreeSet<JobKey>,
+        }
+        #[derive(Serialize)]
+        struct GraphOptions<'a> {
+            event: RunEvent,
+            branch: Option<&'a str>,
+            ignore_image: bool,
+            mode: RunMode,
+        }
+        #[derive(Serialize)]
+        struct Graph<'a> {
+            jobs: Vec<GraphJob<'a>>,
+            order: &'a [JobKey],
+            options: GraphOptions<'a>,
+        }
+        let graph = Graph {
+            jobs: self
+                .jobs
+                .iter()
+                .map(|job| GraphJob {
+                    key: job.key,
+                    name: &job.name,
+                    stage: &job.stage,
+                    commands: &job.commands,
+                    timeout_secs: job.timeout.as_secs(),
+                    retry: job.retry,
+                    working_directory: job.working_directory.as_deref(),
+                    environment: &job.environment,
+                    image: job.image.as_deref(),
+                    condition: &job.condition,
+                    predecessors: &job.predecessors,
+                })
+                .collect(),
+            order: &self.order,
+            options: GraphOptions {
+                event: self.options.event,
+                branch: self.options.branch.as_deref(),
+                ignore_image: self.options.ignore_image,
+                mode: self.options.mode,
+            },
+        };
+        // Serializing these plain structs cannot fail.
+        let json = serde_json::to_vec(&graph).unwrap_or_default();
+        super::identity::sha256_digest(&json)
+    }
+
     fn compute_ancestors(&mut self) {
         for &key in &self.order.clone() {
             let mut ancestors = BTreeSet::new();
@@ -1144,6 +1214,47 @@ mod tests {
             },
         );
         assert_eq!(diags[0].kind, DiagnosticKind::UnknownJobSelected);
+    }
+
+    #[test]
+    fn graph_digest_ignores_selection_but_not_what_runs() {
+        let cfg = config(vec![
+            stage("a", false, vec![job("x"), job("y")]),
+            stage("b", true, vec![job("p"), job("q")]),
+        ]);
+        let full = build(&cfg);
+        let digest = full.graph_digest();
+        assert!(digest.starts_with("sha256:"));
+        assert_eq!(digest.len(), "sha256:".len() + 64);
+        assert_eq!(digest, build(&cfg).graph_digest(), "deterministic");
+
+        let selected = ExecutionPlan::build(
+            &cfg,
+            &PlanOptions {
+                select: vec!["p".into()],
+                ..PlanOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(selected.graph_digest(), digest, "selection is excluded");
+
+        let other_branch = ExecutionPlan::build(
+            &cfg,
+            &PlanOptions {
+                branch: Some("main".into()),
+                ..PlanOptions::default()
+            },
+        )
+        .unwrap();
+        assert_ne!(other_branch.graph_digest(), digest, "branch is included");
+
+        let mut changed = cfg.clone();
+        changed.stages[1].jobs[1].commands = vec!["echo other".into()];
+        assert_ne!(
+            build(&changed).graph_digest(),
+            digest,
+            "commands are included"
+        );
     }
 
     #[test]

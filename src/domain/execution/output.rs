@@ -6,7 +6,7 @@
 //! tail of each stream within [`OutputLimits`], for callers that do not
 //! persist logs.
 
-use super::step::{LogSummary, OutputLimits};
+use super::step::{LogSummary, OutputLimits, StepOutcome};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -42,17 +42,62 @@ pub struct OutputChunk<'a> {
 #[error("output sink failed: {0}")]
 pub struct OutputSinkError(pub String);
 
+/// A step's process was spawned (reported by the runner before any of its
+/// output).
+#[derive(Debug, Clone, Copy)]
+pub struct StepStart<'a> {
+    /// Name of the job the step belongs to.
+    pub job: &'a str,
+    /// 1-based attempt number.
+    pub attempt: u32,
+    /// 0-based index of the step within its job.
+    pub step: usize,
+    /// The step's process group ID, when the runner created one (Unix). Run
+    /// state records it so that recovery can list it under
+    /// `possibly_orphaned`; nothing ever signals a recorded ID.
+    pub process_group: Option<u32>,
+}
+
+/// A step ended and its output is complete (reported by
+/// [`run_attempt`](super::attempt::run_attempt) for every step it records,
+/// including steps that were never spawned).
+#[derive(Debug, Clone, Copy)]
+pub struct StepEnd<'a> {
+    /// Name of the job the step belongs to.
+    pub job: &'a str,
+    /// 1-based attempt number.
+    pub attempt: u32,
+    /// The step's outcome as the runner reported it.
+    pub outcome: &'a StepOutcome,
+}
+
 /// Receives the output chunks of running steps.
 ///
 /// Both streams of a step are drained concurrently, so `write` may be called
 /// concurrently from two futures; implementations use interior mutability.
 /// A slow sink delays reading the step's pipes, so implementations should
 /// return quickly.
+///
+/// The two step hooks default to doing nothing. For one step,
+/// [`OutputSink::step_started`] comes before its chunks and
+/// [`OutputSink::step_finished`] after the last one.
 #[async_trait]
 pub trait OutputSink: Send + Sync {
     /// Accept one chunk. An error stops forwarding for the step; the runner
     /// keeps draining the pipes and reports the error in the step outcome.
     async fn write(&self, chunk: OutputChunk<'_>) -> Result<(), OutputSinkError>;
+
+    /// A step's process was spawned. An error is reported like a failed
+    /// write: the step's `output_error` is set and its attempt ends `error`.
+    async fn step_started(&self, _start: StepStart<'_>) -> Result<(), OutputSinkError> {
+        Ok(())
+    }
+
+    /// A step ended; no further chunk of it follows. An error sets the
+    /// step's `output_error` and ends its attempt with status `error`.
+    async fn step_finished(&self, _end: StepEnd<'_>) -> Result<(), OutputSinkError> {
+        Ok(())
+    }
 }
 
 /// A sink that drops every chunk.

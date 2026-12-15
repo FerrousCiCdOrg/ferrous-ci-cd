@@ -22,6 +22,8 @@ serde_yaml = "0.9"
 toml = "0.9"
 uuid = { version = "1.6", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
+# Source, definition and graph digests of local runs (spec 08, "Identity").
+sha2 = "0.10"
 
 # Web framework
 axum = "0.8"
@@ -44,6 +46,8 @@ dotenv = "0.15"
 
 # Git integration
 git2 = "0.21"
+# `.gitignore` rules for the source digest of a workspace without Git (spec 08).
+ignore = "0.4"
 
 # Authentication
 # aws_lc_rs: aws-lc-rs is already linked via rustls 0.23 (sqlx, lapin); exactly one backend is required.
