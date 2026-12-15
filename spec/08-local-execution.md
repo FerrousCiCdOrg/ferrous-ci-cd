@@ -418,6 +418,17 @@ cancellation and policy blocks are never retried.
   SIGTERM, then SIGKILL after a 10 second grace period. Pending jobs become
   `skipped` with `run_cancelled`.
 - A second SIGINT to the CLI skips the grace period.
+- When a step's shell exits (for any reason), every process still in the
+  step's process group receives SIGKILL, so a background process started by a
+  step (`server &`) never outlives it or holds its output pipes open. A process
+  that left the group (for example with `setsid`) is not tracked; if it keeps
+  the pipes open, the runner stops reading after a short drain timeout and the
+  step's `output_error` says so, which ends the attempt with status `error`.
+  Steps are separate processes, so nothing started by one step is available to
+  the next. *(#98.)*
+- The job timeout is per attempt and shared by the attempt's steps: each step
+  gets what is left of it, and a step that would start with no time left is
+  `timed_out` without being spawned.
 
 ### Ownership and concurrency
 
@@ -735,8 +746,10 @@ interpolation, although the shell may.
 - The working directory is the workspace root joined with
   `job.working_directory`. The plan rejects absolute paths and paths that leave
   the root lexically (`..`); before spawning, the runner resolves the path and
-  rejects it if it does not exist or resolves outside the root through a
-  symbolic link. This is a configuration check, not confinement.
+  rejects it if it resolves outside the root through a symbolic link. A
+  directory that does not exist is not a preflight rejection: the job's first
+  step ends `spawn_failed` with the OS error (see step statuses). This is a
+  configuration check, not confinement.
 - First-release platforms: Linux and macOS (Gate). On other platforms `run`
   fails with `unsupported_platform` before anything is spawned. The IR has no
   `shell` field; selecting a shell is a follow-up.
