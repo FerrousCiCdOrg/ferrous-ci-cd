@@ -14,9 +14,9 @@ use crate::application::dto::run::{
     RunListDocument, ValidationDocument, CANCEL_SCHEMA, VALIDATION_SCHEMA,
 };
 use crate::application::local::{
-    read_definition, CancellationToken, DefinitionIdentity, Diagnostic, LocalApplication, LogRange,
-    LogSliceRequest, OutputStream, Run, RunEventRecord, RunEventType, RunOptions, RunState,
-    Severity, StepRunStatus, MAX_LOG_SLICE_BYTES,
+    read_definition, AttemptRun, CancelLevel, CancellationToken, DefinitionIdentity, Diagnostic,
+    LocalApplication, LogRange, LogSliceRequest, OutputStream, Run, RunEventRecord, RunEventType,
+    RunOptions, RunState, Severity, StepRunStatus, MAX_LOG_SLICE_BYTES,
 };
 use crate::application::use_cases::run_state::RunQueries;
 use clap::{Args, Subcommand, ValueEnum};
@@ -225,10 +225,11 @@ pub enum RunsCommand {
         /// First byte of the stream to read
         #[arg(long, default_value_t = 0, value_name = "BYTES")]
         offset: u64,
-        /// At most this many bytes (at most 1 MiB)
-        #[arg(long, value_name = "BYTES")]
+        /// At most this many bytes (1 to 1 MiB)
+        #[arg(long, value_name = "BYTES", value_parser = clap::value_parser!(u64).range(1..))]
         limit: Option<u64>,
-        /// Keep reading until the step has finished
+        /// Keep reading until the step has finished (waits for the job to
+        /// start if it has not yet)
         #[arg(long)]
         follow: bool,
         #[command(flatten)]
@@ -586,7 +587,8 @@ async fn follow_run(
 
 /// SIGINT/SIGTERM handling of a foreground run: the first signal cancels
 /// gracefully (SIGTERM to each running step's process group, SIGKILL after
-/// the grace period), the second skips the grace period.
+/// the grace period), the second skips the grace period and a third exits
+/// without waiting for the run to end.
 struct InterruptHandler(tokio::task::JoinHandle<()>);
 
 impl InterruptHandler {
@@ -610,9 +612,10 @@ impl InterruptHandler {
                         r = interrupt.recv() => r,
                         r = terminate.recv() => r,
                     };
-                    if received.is_none() || escalate(&cancel) {
+                    if received.is_none() {
                         return;
                     }
+                    escalate(&cancel);
                 }
             })
         };
@@ -621,9 +624,7 @@ impl InterruptHandler {
             let _ = internal;
             tokio::spawn(async move {
                 while tokio::signal::ctrl_c().await.is_ok() {
-                    if escalate(&cancel) {
-                        return;
-                    }
+                    escalate(&cancel);
                 }
             })
         };
@@ -631,16 +632,48 @@ impl InterruptHandler {
     }
 }
 
-/// Raise the cancel level one step; true once it is immediate.
-fn escalate(cancel: &CancellationToken) -> bool {
-    if cancel.is_cancelled() {
-        eprintln!("interrupted again: killing running steps now");
-        cancel.cancel_immediately();
-        true
-    } else {
-        eprintln!("interrupted: cancelling the run (interrupt again to kill at once)");
-        cancel.cancel();
-        false
+/// What one interrupt does to a foreground run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Escalation {
+    /// First interrupt: cancel gracefully.
+    Graceful,
+    /// Second interrupt: skip the grace period.
+    Immediate,
+    /// Any later interrupt: stop waiting and exit at once. The run is left
+    /// to be recovered as `interrupted` by the next reader, so a run that
+    /// cannot finish (a step that survives `SIGKILL`) never traps the user.
+    Abandon,
+}
+
+/// The escalation a new interrupt causes at the token's current level.
+fn next_escalation(level: CancelLevel) -> Escalation {
+    match level {
+        CancelLevel::None => Escalation::Graceful,
+        CancelLevel::Graceful => Escalation::Immediate,
+        CancelLevel::Immediate => Escalation::Abandon,
+    }
+}
+
+/// Raise the cancel level one step, or exit the process (130) once it is
+/// already immediate.
+fn escalate(cancel: &CancellationToken) {
+    match next_escalation(cancel.level()) {
+        Escalation::Graceful => {
+            eprintln!("interrupted: cancelling the run (interrupt again to kill at once)");
+            cancel.cancel();
+        }
+        Escalation::Immediate => {
+            eprintln!(
+                "interrupted again: killing running steps now (interrupt again to exit without waiting)"
+            );
+            cancel.cancel_immediately();
+        }
+        Escalation::Abandon => {
+            eprintln!(
+                "interrupted a third time: exiting without waiting; the run will be recovered as interrupted"
+            );
+            std::process::exit(i32::from(exit::CANCELLED));
+        }
     }
 }
 
@@ -834,16 +867,62 @@ struct LogsRequest {
     follow: bool,
 }
 
+/// The step `requested` (checked against the attempt), or by default the
+/// first step that did not succeed, else the last one that ran.
+fn select_step(
+    attempt: &AttemptRun,
+    requested: Option<usize>,
+    job: &str,
+) -> Result<usize, LocalError> {
+    match requested {
+        Some(step) if step < attempt.steps.len() => Ok(step),
+        Some(step) => Err(LocalError::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "attempt {} of job '{job}' has {} step(s); there is no step {step}",
+                attempt.attempt,
+                attempt.steps.len()
+            ),
+        )),
+        None => {
+            let unsuccessful = attempt.steps.iter().find(|s| {
+                !matches!(
+                    s.status,
+                    StepRunStatus::Succeeded | StepRunStatus::NotRun | StepRunStatus::Pending
+                )
+            });
+            let last_ran = attempt
+                .steps
+                .iter()
+                .rev()
+                .find(|s| !matches!(s.status, StepRunStatus::NotRun | StepRunStatus::Pending));
+            Ok(unsuccessful.or(last_ran).map_or(0, |s| s.index))
+        }
+    }
+}
+
 async fn logs(
     queries: &RunQueries,
     reference: &str,
     request: LogsRequest,
     format: Format,
 ) -> Result<(), LocalError> {
-    let run = queries.get(reference).await?;
+    let mut run = queries.get(reference).await?;
     let run_id = run.run_id();
     let id = run_id.to_string();
     let invalid = |message: String| LocalError::new(ErrorCode::InvalidArgument, message);
+    // A follower may attach before its job starts: wait for the first
+    // attempt while the run is still going (reads also recover a run whose
+    // owner is gone, so this ends).
+    while request.follow
+        && !run.status().is_terminal()
+        && run
+            .job(&request.job)
+            .is_some_and(|job| job.attempts.is_empty())
+    {
+        tokio::time::sleep(FOLLOW_INTERVAL).await;
+        run = queries.get(&id).await?;
+    }
     let job = run.job(&request.job).ok_or_else(|| {
         invalid(format!(
             "run {run_id} has no job '{}' (jobs: {})",
@@ -870,20 +949,7 @@ async fn logs(
             job.name
         ))
     })?;
-    let step = request.step.unwrap_or_else(|| {
-        let unsuccessful = attempt.steps.iter().find(|s| {
-            !matches!(
-                s.status,
-                StepRunStatus::Succeeded | StepRunStatus::NotRun | StepRunStatus::Pending
-            )
-        });
-        let last_ran = attempt
-            .steps
-            .iter()
-            .rev()
-            .find(|s| !matches!(s.status, StepRunStatus::NotRun | StepRunStatus::Pending));
-        unsuccessful.or(last_ran).map_or(0, |s| s.index)
-    });
+    let step = select_step(attempt, request.step, &job.name)?;
     let mut range = match request.tail {
         Some(lines) => LogRange::Tail { lines },
         None => LogRange::Bytes {
@@ -1007,6 +1073,16 @@ mod tests {
         assert_eq!(run_exit_code(RunState::Cancelled), 130);
         assert_eq!(run_exit_code(RunState::Error), 7);
         assert_eq!(run_exit_code(RunState::Interrupted), 7);
+    }
+
+    #[test]
+    fn each_interrupt_escalates_one_step_and_the_third_abandons_the_wait() {
+        assert_eq!(next_escalation(CancelLevel::None), Escalation::Graceful);
+        assert_eq!(
+            next_escalation(CancelLevel::Graceful),
+            Escalation::Immediate
+        );
+        assert_eq!(next_escalation(CancelLevel::Immediate), Escalation::Abandon);
     }
 
     #[test]

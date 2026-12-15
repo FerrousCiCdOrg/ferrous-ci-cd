@@ -248,6 +248,15 @@ fn a_failing_step_exits_1_with_a_clean_json_result_and_its_logs_are_inspectable(
     ]));
     assert_eq!(rest["events"].as_array().unwrap().len(), 1);
 
+    // A step index out of range is a usage error about the step, not a
+    // missing run.
+    let no_step = ws.output(&["runs", "logs", "latest", "unit", "--step", "9", "--json"]);
+    assert_eq!(code(&no_step), 2, "{}", stderr(&no_step));
+    assert_eq!(json(&no_step)["code"], "invalid_argument");
+    // A zero-byte limit would make --follow spin without progress.
+    let zero = ws.output(&["runs", "logs", "latest", "unit", "--limit", "0", "--follow"]);
+    assert_eq!(code(&zero), 2, "{}", stderr(&zero));
+
     let list = json(&ws.output(&["runs", "list", "--json"]));
     assert_eq!(list["schema"], "ferrous.run-list/v1");
     assert_eq!(list["runs"][0]["run_id"], run_id.as_str());
@@ -455,6 +464,38 @@ stages:
         .collect();
     assert_eq!(types.first().map(String::as_str), Some("run.queued"));
     assert_eq!(types.last().map(String::as_str), Some("run.finished"));
+}
+
+#[cfg(unix)]
+#[test]
+fn logs_follow_waits_for_a_job_that_has_not_started() {
+    let ws = Workspace::with_pipeline(
+        r#"
+version: "1.0"
+triggers:
+  - type: Manual
+stages:
+  - name: first
+    jobs:
+      - name: gate
+        commands:
+          - touch ready; while [ ! -f go ]; do sleep 0.05; done
+  - name: second
+    jobs:
+      - name: later
+        commands:
+          - echo later output
+"#,
+    );
+    let run = ws.spawn(&["run", "--json"]);
+    wait_for_file(&ws.path("ready"));
+    // `later` has not started: the follower waits for it instead of failing.
+    let follower = ws.spawn(&["runs", "logs", "latest", "later", "--follow"]);
+    std::fs::write(ws.path("go"), "").unwrap();
+    assert_eq!(code(&finish(run)), 0);
+    let followed = finish(follower);
+    assert_eq!(code(&followed), 0, "{}", stderr(&followed));
+    assert_eq!(String::from_utf8_lossy(&followed.stdout), "later output\n");
 }
 
 /// Whether a process exists (it may be a zombie until reaped).
