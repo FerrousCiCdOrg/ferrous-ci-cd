@@ -99,3 +99,7 @@ path = "src/main.rs"
 [lib]
 name = "ferrous_ci_cd"
 path = "src/lib.rs"
+
+[[bench]]
+name = "pipeline_config"
+harness = false
