@@ -202,8 +202,28 @@ impl StoreInner {
         self.runs_dir.join(id.to_string())
     }
 
-    /// Create the state directories (idempotent and safe to race).
+    /// Create the state directories (idempotent and safe to race). On Unix
+    /// the state directory is created readable by its owner only (`0700`):
+    /// logs are redacted of granted secrets, but may hold other output that
+    /// other local users should not read. An existing directory keeps its
+    /// permissions.
     fn ensure_dirs(&self) -> Result<(), RunStoreError> {
+        if let Some(parent) = self.state_dir.parent() {
+            fs::create_dir_all(parent).map_err(io("create", parent))?;
+        }
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        match builder.create(&self.state_dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                return Err(RunStoreError::io(
+                    format!("create {}", self.state_dir.display()),
+                    e,
+                ))
+            }
+        }
         fs::create_dir_all(&self.runs_dir).map_err(io("create", &self.runs_dir))
     }
 
@@ -548,24 +568,44 @@ fn event_lines(bytes: &[u8]) -> impl Iterator<Item = (&[u8], bool)> {
     })
 }
 
-/// Remove a torn last line (one the previous owner did not finish), and
-/// return the remaining length and the last `seq`.
+/// Cut the event log after its last good event, and return the remaining
+/// length and the last `seq`.
+///
+/// A torn last line (one the previous owner did not finish) is the normal
+/// case. A line that does not parse or does not continue the sequence (a
+/// write that failed and could not be undone, or blocks lost to a power
+/// loss before the log was synced) also ends the good part: everything from
+/// it on is dropped, with a warning, so that recovery always succeeds and a
+/// damaged log never blocks the workspace.
 fn repair_events(file: &mut File, path: &Path) -> Result<(u64, u64), RunStoreError> {
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).map_err(io("read", path))?;
-    let complete = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-    if complete < bytes.len() {
-        file.set_len(complete as u64)
-            .map_err(io("truncate torn line of", path))?;
+    let mut good = 0;
+    let mut last_seq = 0;
+    for (line, complete) in event_lines(&bytes) {
+        let parsed = serde_json::from_slice::<RunEventRecord>(line);
+        match parsed {
+            Ok(event) if complete && event.seq == last_seq + 1 => {
+                last_seq = event.seq;
+                good += line.len() + 1;
+            }
+            _ if !complete => break,
+            _ => {
+                tracing::warn!(
+                    path = %path.display(),
+                    dropped_bytes = bytes.len() - good,
+                    "dropping a damaged tail of a run's event log"
+                );
+                break;
+            }
+        }
+    }
+    if good < bytes.len() {
+        file.set_len(good as u64)
+            .map_err(io("truncate damaged tail of", path))?;
         file.sync_all().map_err(io("sync", path))?;
     }
-    let mut last_seq = 0;
-    for (line, _) in event_lines(&bytes[..complete]) {
-        let event: RunEventRecord = serde_json::from_slice(line)
-            .map_err(|e| RunStoreError::Corrupt(format!("{}: {e}", path.display())))?;
-        last_seq = event.seq;
-    }
-    Ok((complete as u64, last_seq))
+    Ok((good as u64, last_seq))
 }
 
 #[async_trait]
@@ -637,6 +677,10 @@ struct WriterInner {
     limits: OutputLimits,
     /// The held owner lock; `None` once released.
     owner: Mutex<Option<File>>,
+    /// Serializes snapshot writes (they share one temporary file) and
+    /// orders them before the release: a save that starts after the release
+    /// fails instead of replacing the final snapshot.
+    snapshot: Mutex<()>,
     events: Mutex<EventLog>,
     logs: Mutex<HashMap<LogKey, SegmentWriter>>,
     last_seq: AtomicU64,
@@ -646,6 +690,9 @@ struct WriterInner {
 struct EventLog {
     file: File,
     len: u64,
+    /// A failed append could not be undone: the file may end in a partial
+    /// batch, so nothing more is appended to it (recovery repairs it).
+    broken: bool,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -673,9 +720,11 @@ impl FileRunWriter {
                 dir,
                 limits,
                 owner: Mutex::new(Some(owner)),
+                snapshot: Mutex::new(()),
                 events: Mutex::new(EventLog {
                     file: events,
                     len: events_len,
+                    broken: false,
                 }),
                 logs: Mutex::new(HashMap::new()),
                 last_seq: AtomicU64::new(last_seq),
@@ -713,6 +762,13 @@ impl WriterInner {
             return Ok(());
         }
         let mut log = lock(&self.events);
+        let path = self.dir.join(EVENTS);
+        if log.broken {
+            return Err(RunStoreError::io(
+                format!("append to {}", path.display()),
+                "an earlier failed append could not be undone",
+            ));
+        }
         let mut expected = self.last_seq.load(Ordering::SeqCst) + 1;
         let mut buffer = Vec::new();
         for event in events {
@@ -727,14 +783,20 @@ impl WriterInner {
                 .map_err(|e| RunStoreError::io("serialize event", e))?;
             buffer.push(b'\n');
         }
-        let path = self.dir.join(EVENTS);
         if let Err(error) = log.file.write_all(&buffer) {
             // Remove whatever part of the batch reached the file, so that a
             // retry continues a clean log.
-            let _ = log.file.set_len(log.len);
+            let undo = log.len;
+            let message = match log.file.set_len(undo) {
+                Ok(()) => error.to_string(),
+                Err(truncate) => {
+                    log.broken = true;
+                    format!("{error}; truncating back to {undo} bytes also failed: {truncate}")
+                }
+            };
             return Err(RunStoreError::io(
                 format!("append to {}", path.display()),
-                error,
+                message,
             ));
         }
         log.len += buffer.len() as u64;
@@ -743,6 +805,7 @@ impl WriterInner {
     }
 
     fn save(&self, run: &Run) -> Result<(), RunStoreError> {
+        let _snapshot = lock(&self.snapshot);
         self.ensure_owner()?;
         let bytes = serde_json::to_vec_pretty(run)
             .map_err(|e| RunStoreError::io("serialize run snapshot", e))?;
@@ -764,6 +827,9 @@ impl WriterInner {
     }
 
     fn release(&self) -> Result<(), RunStoreError> {
+        // Wait for a snapshot write in progress (lock order: snapshot, then
+        // owner, as in `save`).
+        let _snapshot = lock(&self.snapshot);
         let mut owner = lock(&self.owner);
         if owner.is_none() {
             return Ok(());
@@ -840,4 +906,161 @@ pub fn local_host_name() -> String {
     std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_else(|_| "unknown".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::execution::identity::{DefinitionIdentity, SourceIdentity, Vcs};
+    use crate::domain::execution::{
+        Caller, ExecutionPlan, NewRun, OwnerRecord, PlanOptions, RunState,
+    };
+    use crate::domain::value_objects::pipeline_config::{Job, PipelineConfig, Stage, Trigger};
+    use chrono::Utc;
+
+    fn queued() -> (Run, Vec<RunEventRecord>) {
+        let mut job = Job::new("job".into());
+        job.commands = vec!["true".into()];
+        let config = PipelineConfig::new(
+            vec![Stage::new("only".into(), vec![job])],
+            vec![Trigger::Manual],
+        );
+        let plan = ExecutionPlan::build(&config, &PlanOptions::default()).unwrap();
+        let run_id = RunId::new_random();
+        let (run, events) = Run::queue(NewRun {
+            run_id,
+            parent_run_id: None,
+            plan: &plan,
+            max_parallel: 1,
+            caller: Caller::Cli,
+            source: SourceIdentity {
+                workspace_root: "/ws".into(),
+                vcs: Vcs::None,
+                head: None,
+                branch: None,
+                dirty: false,
+                digest: "sha256:aa".into(),
+                digest_at_finish: None,
+                changed_during_run: false,
+            },
+            definition: DefinitionIdentity {
+                path: "p.yaml".into(),
+                file_digest: "sha256:bb".into(),
+                ir_digest: "sha256:cc".into(),
+            },
+            owner: OwnerRecord {
+                pid: 1,
+                host: "h".into(),
+                started_at: Utc::now(),
+            },
+            log_limits: OutputLimits::default(),
+            shell: "/bin/sh".into(),
+            created_at: Utc::now(),
+        });
+        let records = events
+            .into_iter()
+            .zip(1..)
+            .map(|(event, seq)| RunEventRecord::new(run_id, seq, Utc::now(), event))
+            .collect();
+        (run, records)
+    }
+
+    #[test]
+    fn a_save_after_the_release_never_replaces_the_final_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileRunStore::new(dir.path());
+        let (mut run, events) = queued();
+        let writer = store.inner.create(&run, &events).unwrap();
+        let stale = run.clone();
+        run.fail("final", Utc::now());
+        writer.inner.save(&run).unwrap();
+        writer.inner.release().unwrap();
+
+        let error = writer.inner.save(&stale).unwrap_err();
+        assert_eq!(error.code(), "state_io");
+        assert!(error.to_string().contains("released"), "{error}");
+        let stored = store.inner.load(run.run_id()).unwrap();
+        assert_eq!(stored.run.status(), RunState::Error);
+        assert_eq!(stored.run, run);
+        assert!(writer.inner.append(&[]).is_err(), "appends are refused too");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_state_directory_is_private_to_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileRunStore::new(dir.path());
+        let (run, events) = queued();
+        let writer = store.inner.create(&run, &events).unwrap();
+        let mode = fs::metadata(store.state_dir())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+        writer.inner.release().unwrap();
+    }
+
+    #[test]
+    fn recovery_cuts_a_damaged_event_log_after_its_last_good_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileRunStore::new(dir.path());
+        let (run, events) = queued();
+        let writer = store.inner.create(&run, &events).unwrap();
+        writer.inner.release().unwrap();
+        drop(writer);
+        let path = store.run_dir(run.run_id()).join(EVENTS);
+        let good = fs::read(&path).unwrap();
+        let mut damaged = good.clone();
+        // A partial line in the middle (a failed append that could not be
+        // undone), then a complete event after it.
+        damaged.extend_from_slice(b"{\"schema\":\"ferr\n");
+        damaged.extend_from_slice(&good);
+        fs::write(&path, &damaged).unwrap();
+
+        let writer = store
+            .inner
+            .take_over(run.run_id())
+            .unwrap()
+            .expect("the lock is free");
+        assert_eq!(
+            writer.inner.last_seq.load(Ordering::SeqCst),
+            events.len() as u64
+        );
+        assert_eq!(fs::read(&path).unwrap(), good);
+        writer.inner.release().unwrap();
+    }
+
+    #[test]
+    fn concurrent_saves_never_tear_the_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileRunStore::new(dir.path());
+        let (run, events) = queued();
+        let writer = store.inner.create(&run, &events).unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..25 {
+                        writer.inner.save(&run).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(store.inner.load(run.run_id()).unwrap().run, run);
+        writer.inner.release().unwrap();
+    }
+
+    #[test]
+    fn an_append_that_cannot_be_undone_stops_further_appends() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileRunStore::new(dir.path());
+        let (run, events) = queued();
+        let writer = store.inner.create(&run, &events).unwrap();
+        lock(&writer.inner.events).broken = true;
+        let mut next = events[0].clone();
+        next.seq = writer.inner.last_seq.load(Ordering::SeqCst) + 1;
+        let error = writer.inner.append(&[next]).unwrap_err();
+        assert!(error.to_string().contains("could not be undone"), "{error}");
+        writer.inner.release().unwrap();
+    }
 }

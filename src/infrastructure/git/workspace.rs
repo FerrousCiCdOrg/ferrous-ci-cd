@@ -159,17 +159,19 @@ fn is_excluded(path: &str) -> bool {
 fn git_digest(repo: &Repository, root: &Path) -> Result<String, WorkspaceInspectionError> {
     let index = repo.index().map_err(|e| git_error(&e))?;
     let mut builder = SourceDigestBuilder::new();
+    // Paths are bytes in Git; a name that is not UTF-8 is still read from
+    // the filesystem by its bytes (only its digest key is lossy).
     let mut seen = BTreeSet::new();
     for entry in index.iter() {
         let path = String::from_utf8_lossy(&entry.path).into_owned();
-        if is_excluded(&path) || !seen.insert(path.clone()) {
+        if is_excluded(&path) || !seen.insert(entry.path.clone()) {
             continue;
         }
         if entry.mode == 0o160_000 {
             builder.add(path, SourceMode::Submodule, entry.id.to_string());
             continue;
         }
-        add_file(&mut builder, root, &path)?;
+        add_file(&mut builder, &root.join(git_path(&entry.path)), path)?;
     }
     let statuses = repo
         .statuses(Some(&mut status_options()))
@@ -178,11 +180,12 @@ fn git_digest(repo: &Repository, root: &Path) -> Result<String, WorkspaceInspect
         if !entry.status().contains(git2::Status::WT_NEW) {
             continue;
         }
-        let Ok(path) = entry.path() else { continue };
-        if is_excluded(path) || !seen.insert(path.to_string()) {
+        let bytes = entry.path_bytes();
+        let path = String::from_utf8_lossy(bytes).into_owned();
+        if is_excluded(&path) || !seen.insert(bytes.to_vec()) {
             continue;
         }
-        add_file(&mut builder, root, path)?;
+        add_file(&mut builder, &root.join(git_path(bytes)), path)?;
     }
     Ok(builder.finish())
 }
@@ -200,6 +203,16 @@ fn plain_digest(root: &Path) -> Result<String, WorkspaceInspectionError> {
         .git_exclude(false)
         .require_git(false)
         .follow_links(false)
+        // Never descend into excluded directories (`.git/` can be large).
+        .filter_entry({
+            let root = root.to_path_buf();
+            move |entry| {
+                entry
+                    .path()
+                    .strip_prefix(&root)
+                    .map_or(true, |relative| !is_excluded(&relative_name(relative)))
+            }
+        })
         .build();
     for entry in walker {
         let entry = entry.map_err(|e| WorkspaceInspectionError(e.to_string()))?;
@@ -212,28 +225,45 @@ fn plain_digest(root: &Path) -> Result<String, WorkspaceInspectionError> {
         let Ok(relative) = entry.path().strip_prefix(root) else {
             continue;
         };
-        let path = relative
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("/");
+        let path = relative_name(relative);
         if is_excluded(&path) {
             continue;
         }
-        add_file(&mut builder, root, &path)?;
+        add_file(&mut builder, entry.path(), path)?;
     }
     Ok(builder.finish())
 }
 
-/// Hash one entry as the working tree holds it; a tracked file that was
-/// deleted contributes nothing.
+/// A relative path as a `/`-separated name.
+fn relative_name(relative: &Path) -> String {
+    relative
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// A path from Git (bytes) as a filesystem path.
+#[cfg(unix)]
+fn git_path(bytes: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
+}
+
+/// A path from Git (bytes) as a filesystem path (UTF-8 on Windows).
+#[cfg(not(unix))]
+fn git_path(bytes: &[u8]) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+}
+
+/// Hash the entry at `full` as the working tree holds it under the digest
+/// key `path`; a tracked file that was deleted contributes nothing.
 fn add_file(
     builder: &mut SourceDigestBuilder,
-    root: &Path,
-    path: &str,
+    full: &Path,
+    path: String,
 ) -> Result<(), WorkspaceInspectionError> {
-    let full = root.join(path);
-    let meta = match fs::symlink_metadata(&full) {
+    let meta = match fs::symlink_metadata(full) {
         Ok(meta) => meta,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => {
@@ -244,7 +274,7 @@ fn add_file(
         }
     };
     if meta.file_type().is_symlink() {
-        let target = fs::read_link(&full)
+        let target = fs::read_link(full)
             .map_err(|e| WorkspaceInspectionError(format!("read link {}: {e}", full.display())))?;
         let digest = Sha256::digest(target.to_string_lossy().as_bytes());
         builder.add(path, SourceMode::Symlink, hex(&digest));
@@ -258,7 +288,7 @@ fn add_file(
     } else {
         SourceMode::File
     };
-    builder.add(path, mode, hash_file(&full)?);
+    builder.add(path, mode, hash_file(full)?);
     Ok(())
 }
 
@@ -352,5 +382,35 @@ mod tests {
         let nested = root.join("sub");
         fs::create_dir_all(&nested).unwrap();
         assert_eq!(FsWorkspaceInspector::resolve_root(&nested).unwrap(), root);
+    }
+
+    /// Linux file names are bytes; macOS (APFS) refuses names that are not
+    /// UTF-8, so this runs on Linux only.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn files_whose_names_are_not_utf8_still_count() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let name = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
+        let inspector = FsWorkspaceInspector::new();
+
+        // Without Git.
+        fs::write(root.join(name), "one").unwrap();
+        let start = inspector.digest(&root).await.unwrap();
+        fs::write(root.join(name), "two").unwrap();
+        assert_ne!(inspector.digest(&root).await.unwrap(), start);
+
+        // With Git: untracked, then tracked.
+        let repo = Repository::init(&root).unwrap();
+        let untracked = inspector.digest(&root).await.unwrap();
+        fs::write(root.join(name), "three").unwrap();
+        assert_ne!(inspector.digest(&root).await.unwrap(), untracked);
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new(name)).unwrap();
+        index.write().unwrap();
+        let tracked = inspector.digest(&root).await.unwrap();
+        fs::write(root.join(name), "four").unwrap();
+        assert_ne!(inspector.digest(&root).await.unwrap(), tracked);
     }
 }

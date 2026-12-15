@@ -1308,7 +1308,25 @@ impl Run {
             .filter(|j| j.flaky)
             .map(|j| j.name.clone())
             .collect();
-        self.failures = self.jobs.iter().filter_map(failure_of).collect();
+        // Recomputed (a failed final write ends a finished run `error`);
+        // excerpts already attached to the same step are kept.
+        let previous = std::mem::take(&mut self.failures);
+        self.failures = self
+            .jobs
+            .iter()
+            .filter_map(failure_of)
+            .map(|mut failure| {
+                failure.excerpt = previous
+                    .iter()
+                    .find(|p| {
+                        p.job == failure.job
+                            && p.attempt == failure.attempt
+                            && p.step == failure.step
+                    })
+                    .and_then(|p| p.excerpt.clone());
+                failure
+            })
+            .collect();
     }
 
     fn finished_event(&self) -> PendingEvent {
@@ -1512,6 +1530,19 @@ mod tests {
         assert!(verdict.reasons.contains(&"job_failed:build".to_string()));
         assert!(run.start_job(lint.key(), now()).is_err());
         assert!(run.request_cancel().is_empty(), "terminal run");
+
+        // A failed final write ends the run `error`; the attribution and its
+        // excerpt survive.
+        let excerpt = LogExcerpt {
+            stream: OutputStream::Stderr,
+            from_line: 3,
+            lines: vec!["boom".into()],
+        };
+        run.set_failure_excerpt(0, excerpt.clone());
+        run.fail("final state write failed", now());
+        assert_eq!(run.status(), RunState::Error);
+        assert_eq!(run.failures().len(), 1);
+        assert_eq!(run.failures()[0].excerpt, Some(excerpt));
     }
 
     #[test]

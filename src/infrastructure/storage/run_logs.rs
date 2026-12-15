@@ -56,7 +56,12 @@ pub(super) struct SegmentWriter {
     tail: u64,
     segment: u64,
     total: u64,
-    current: Option<(u64, File)>,
+    /// Start of the segment written last. Its file is opened per write and
+    /// closed again, so a run with many steps holds no descriptor per step.
+    current: Option<u64>,
+    /// A failed write could not be undone: the segment may hold bytes the
+    /// offsets do not account for, so nothing more is written.
+    broken: bool,
     /// Starts of the tail segments still on disk, oldest first (excluding
     /// the head segment).
     tail_segments: VecDeque<u64>,
@@ -72,6 +77,7 @@ impl SegmentWriter {
             segment: segment_bytes(limits),
             total: 0,
             current: None,
+            broken: false,
             tail_segments: VecDeque::new(),
         }
     }
@@ -91,6 +97,12 @@ impl SegmentWriter {
         if data.is_empty() {
             return Ok(());
         }
+        if self.broken {
+            return Err(RunStoreError::io(
+                format!("write log {}", self.dir.join(self.stream).display()),
+                "an earlier failed write could not be undone",
+            ));
+        }
         if self.current.is_none() && !self.dir.exists() {
             fs::create_dir_all(&self.dir).map_err(|e| {
                 RunStoreError::io(format!("create log directory {}", self.dir.display()), e)
@@ -98,32 +110,39 @@ impl SegmentWriter {
         }
         while !data.is_empty() {
             let (start, end) = self.segment_of(self.total);
-            if self.current.as_ref().map(|(s, _)| *s) != Some(start) {
-                let path = segment_path(&self.dir, self.stream, start);
-                let file = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&path)
-                    .map_err(|e| {
-                        RunStoreError::io(format!("open log segment {}", path.display()), e)
-                    })?;
+            let path = segment_path(&self.dir, self.stream, start);
+            let mut file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .map_err(|e| {
+                    RunStoreError::io(format!("open log segment {}", path.display()), e)
+                })?;
+            if self.current != Some(start) {
                 if start >= self.head {
                     self.tail_segments.push_back(start);
                 }
-                self.current = Some((start, file));
+                self.current = Some(start);
             }
             let room = usize::try_from(end - self.total).unwrap_or(usize::MAX);
             let take = room.min(data.len());
-            if let Some((_, file)) = self.current.as_mut() {
-                file.write_all(&data[..take]).map_err(|e| {
-                    RunStoreError::io(
+            if let Err(error) = file.write_all(&data[..take]) {
+                // Readers derive offsets from segment sizes: remove whatever
+                // part of the write reached the file.
+                let written = self.total - start;
+                let message = match file.set_len(written) {
+                    Ok(()) => error.to_string(),
+                    Err(truncate) => {
+                        self.broken = true;
                         format!(
-                            "write log segment {}",
-                            segment_path(&self.dir, self.stream, start).display()
-                        ),
-                        e,
-                    )
-                })?;
+                            "{error}; truncating back to {written} bytes also failed: {truncate}"
+                        )
+                    }
+                };
+                return Err(RunStoreError::io(
+                    format!("write log segment {}", path.display()),
+                    message,
+                ));
             }
             self.total += take as u64;
             data = &data[take..];
@@ -507,6 +526,39 @@ mod tests {
         assert_eq!(tail.data, &data[92..]);
         assert!(tail.eof);
         assert_eq!(tail.total_bytes, 100);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writers_hold_no_descriptor_between_writes() {
+        fn open_descriptors() -> usize {
+            fs::read_dir("/dev/fd").unwrap().count()
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let before = open_descriptors();
+        // One writer per stream of 256 steps, all alive at once, as in a run.
+        let writers: Vec<_> = (0..512)
+            .map(|i| {
+                let mut writer = SegmentWriter::new(
+                    dir.path().join(i.to_string()),
+                    OutputStream::Stdout,
+                    limits(8, 16),
+                );
+                writer.write(b"output\n").unwrap();
+                writer
+            })
+            .collect();
+        let after = open_descriptors();
+        assert!(
+            after < before + 128,
+            "{} descriptors held by {} writers",
+            after.saturating_sub(before),
+            writers.len()
+        );
+        assert_eq!(
+            bytes(&dir.path().join("511"), limits(8, 16), 0, 64).data,
+            b"output\n"
+        );
     }
 
     #[test]

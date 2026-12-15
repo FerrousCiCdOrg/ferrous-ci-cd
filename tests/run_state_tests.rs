@@ -323,7 +323,7 @@ async fn an_owner_that_died_before_starting_does_not_block_the_workspace() {
 async fn a_crashed_owner_is_recovered_as_interrupted_despite_a_torn_event_line() {
     let ws = Workspace::new();
     let ready = ws.path("ready");
-    let command = format!("touch '{}'; sleep 60", ready.display());
+    let command = format!("echo started >&2; touch '{}'; sleep 60", ready.display());
     let config = pipeline(vec![
         ("work", vec![job("work", &[&command, "echo next"])]),
         ("later", vec![job("later", &["true"])]),
@@ -358,6 +358,22 @@ async fn a_crashed_owner_is_recovered_as_interrupted_despite_a_torn_event_line()
         group.is_some_and(|g| g > 0),
         "the running step's group is recorded"
     );
+    // And its first output reached the log (for the failure excerpt).
+    let deadline = Instant::now() + WAIT;
+    while ws
+        .queries()
+        .log(
+            "latest",
+            &slice("work", 1, 0, OutputStream::Stderr, all_bytes(0)),
+        )
+        .await
+        .unwrap()
+        .data
+        .is_empty()
+    {
+        assert!(Instant::now() < deadline, "the output was never stored");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     // Crash: the owner's future is dropped (its processes are killed by the
     // runner's guard, its lock closed), and it dies in the middle of an
@@ -399,6 +415,12 @@ async fn a_crashed_owner_is_recovered_as_interrupted_despite_a_torn_event_line()
     );
     assert_eq!(run.possibly_orphaned().len(), 1);
     assert_eq!(Some(run.possibly_orphaned()[0].process_group), group);
+    assert_eq!(run.failures().len(), 1);
+    let excerpt = run.failures()[0]
+        .excerpt
+        .as_ref()
+        .expect("recovery attaches an excerpt");
+    assert_eq!(excerpt.lines, ["started"]);
 
     let events = ws.queries().events("latest", 0, None).await.unwrap().events;
     assert_consecutive(&events);

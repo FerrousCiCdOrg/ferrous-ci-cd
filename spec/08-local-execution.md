@@ -943,8 +943,19 @@ Run state is stored without any service (#100):
   (`F_FULLFSYNC` on macOS). After a power loss, a snapshot that cannot be
   parsed is reported as `state_io` for that run and skipped when listing.
 - An event batch is appended with one write; on failure the file is truncated
-  back to its previous length, so a retry continues a clean log. The events
-  file is synced when the owner releases the run.
+  back to its previous length, so a retry continues a clean log. If that
+  truncation fails too, the writer appends nothing more and the run ends as
+  under "A failed final write". The events file is synced when the owner
+  releases the run. Recovery keeps the events up to the last line that parses
+  and continues the `seq` sequence and drops the rest (a torn last line, or a
+  damaged tail after a power loss), so a damaged log never blocks the
+  workspace.
+- Snapshot writes of one owner are serialized, and none is accepted after the
+  owner released the run, so the final snapshot is never replaced by an
+  earlier one.
+- Log segments are opened for each write and closed again (no descriptor is
+  held per step); a write that fails is truncated back like an event batch.
+- On Unix, `.ferrous/state/` is created with mode `0700`.
 - A run refused by the run-level checks (platform, workspace root, working
   directories) after it was queued is recorded `error` with the reason;
   nothing was spawned.

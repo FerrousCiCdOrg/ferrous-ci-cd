@@ -127,10 +127,6 @@ pub async fn run_attempt(
     })
 }
 
-/// The attempt's environment plus the per-step reserved variable
-/// `FERROUS_STEP`, appended last so that nothing overrides it (spec 08,
-/// "Environment", level 6). The caller resolves every other level, including
-/// the other reserved variables, which are the same for all steps.
 /// Tell the sink that a step ended. A sink that cannot record the end (run
 /// state could not be written) sets the step's `output_error`, which ends the
 /// attempt with status `error` like any other lost output.
@@ -150,6 +146,10 @@ async fn report_step_end(
     outcome
 }
 
+/// The attempt's environment plus the per-step reserved variable
+/// `FERROUS_STEP`, appended last so that nothing overrides it (spec 08,
+/// "Environment", level 6). The caller resolves every other level, including
+/// the other reserved variables, which are the same for all steps.
 fn step_environment(environment: &[(String, String)], index: usize) -> Vec<(String, String)> {
     let mut step = Vec::with_capacity(environment.len() + 1);
     step.extend_from_slice(environment);
