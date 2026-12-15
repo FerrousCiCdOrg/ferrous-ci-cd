@@ -4,6 +4,7 @@
 
 pub mod entities;
 pub mod events;
+pub mod pipeline_dsl;
 pub mod repositories;
 pub mod services;
 pub mod value_objects;

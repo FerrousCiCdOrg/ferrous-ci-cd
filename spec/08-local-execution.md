@@ -22,12 +22,12 @@ does not define a second loader, parser or DSL: every front-end lowers to the
 IR, and local execution starts from a `PipelineConfig` that has already passed
 `PipelineConfig::validate`.
 
-**Prerequisite.** This contract assumes PR #84 has merged: spec 07, the
-pipeline-wide graph checks in `PipelineConfig::validate` (unique job names,
-known, non-self and non-later-stage `needs`, no cycles), and
-`pipeline emit --format json`. `main` before #84 has none of them, and no
-execution leaf may start from it; a plan builder that ran on the older
-`validate` could hang on a cycle or an unknown `needs`.
+**Prerequisite.** This contract builds on PR #84, which is merged into
+`main`: spec 07, the pipeline-wide graph checks in `PipelineConfig::validate`
+(unique job names, known, non-self and non-later-stage `needs`, no cycles), and
+`pipeline emit --format json`. No execution leaf may start from a `main` older
+than #84; a plan builder that ran on the older `validate` could hang on a cycle
+or an unknown `needs`.
 
 ### Release classification
 
@@ -915,7 +915,7 @@ Each decision records the question from the PR #84 review or #97 and the reason.
 
 ## Follow-ups for the IR
 
-These change PR #84's files and belong to the IR owner (#83) or the named leaf;
+These change the IR files that PR #84 added and belong to the IR owner (#83) or the named leaf;
 this contract does not edit them.
 
 - Return structured diagnostics (all errors, with kind and path) from

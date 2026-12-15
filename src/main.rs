@@ -4,8 +4,10 @@
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use ferrous_ci_cd::domain::PipelineConfig;
+use ferrous_ci_cd::infrastructure::pipeline_source::{self, PipelineFormat};
 use ferrous_ci_cd::{init, Config};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tracing::info;
 
 /// Ferrous CI/CD - A modern CI/CD system built with Rust
@@ -63,6 +65,54 @@ enum Commands {
         #[command(subcommand)]
         command: BuildCommands,
     },
+
+    /// Inspect pipeline definitions
+    Pipeline {
+        #[command(subcommand)]
+        command: PipelineCommands,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum PipelineCommands {
+    /// Check that a pipeline definition parses and holds together
+    Validate {
+        /// Pipeline definition file (.yaml, .yml, .toml or .json)
+        file: PathBuf,
+    },
+
+    /// Print a pipeline definition in the canonical intermediate representation
+    ///
+    /// Every front-end lowers to the same representation, so this is how a
+    /// definition written in one notation becomes a definition in another --
+    /// and how a generated definition becomes a static file the server can read
+    /// without running anything to produce it.
+    Emit {
+        /// Pipeline definition file (.yaml, .yml, .toml or .json)
+        file: PathBuf,
+
+        /// Output format
+        #[arg(long, value_enum, default_value_t = EmitFormat::Json)]
+        format: EmitFormat,
+    },
+}
+
+/// The formats the intermediate representation can be written back out in
+#[derive(clap::ValueEnum, Clone, Copy, Debug)]
+enum EmitFormat {
+    /// JSON, the canonical encoding for generated definitions
+    Json,
+    /// YAML
+    Yaml,
+}
+
+impl From<EmitFormat> for PipelineFormat {
+    fn from(format: EmitFormat) -> Self {
+        match format {
+            EmitFormat::Json => PipelineFormat::Json,
+            EmitFormat::Yaml => PipelineFormat::Yaml,
+        }
+    }
 }
 
 #[derive(Subcommand, Debug)]
@@ -154,9 +204,6 @@ async fn main() -> Result<()> {
     // Initialize the system
     init()?;
 
-    // Load configuration
-    let config = Config::from_file(&cli.config)?;
-
     // Set verbosity
     let log_level = match cli.verbose {
         0 => "info",
@@ -166,8 +213,23 @@ async fn main() -> Result<()> {
 
     info!("Starting Ferrous CI/CD with log level: {}", log_level);
 
+    // A pipeline definition is an ordinary file. Reading one needs no server
+    // configuration, so this subcommand is dispatched before the config is loaded.
+    let command = match cli.command {
+        Some(Commands::Pipeline { command }) => {
+            // Loading reads the file synchronously; keep it off the async workers.
+            return tokio::task::spawn_blocking(move || handle_pipeline_command(&command))
+                .await
+                .context("the pipeline command panicked")?;
+        }
+        other => other,
+    };
+
+    // Load configuration
+    let config = Config::from_file(&cli.config)?;
+
     // Execute command
-    match cli.command {
+    match command {
         None | Some(Commands::Server { .. }) => {
             run_server(config).await?;
         }
@@ -182,6 +244,39 @@ async fn main() -> Result<()> {
         }
         Some(Commands::Build { command }) => {
             handle_build_command(config, command).await?;
+        }
+        Some(Commands::Pipeline { .. }) => unreachable!("dispatched before the config is loaded"),
+    }
+
+    Ok(())
+}
+
+/// Load and validate a pipeline definition, naming the file in any error
+fn load_pipeline(file: &Path) -> Result<PipelineConfig> {
+    pipeline_source::from_path(file)
+        .with_context(|| format!("failed to load pipeline definition '{}'", file.display()))
+}
+
+fn handle_pipeline_command(command: &PipelineCommands) -> Result<()> {
+    match command {
+        PipelineCommands::Validate { file } => {
+            let config = load_pipeline(file)?;
+            let jobs: usize = config.stages.iter().map(|stage| stage.jobs.len()).sum();
+
+            println!(
+                "{} is valid: version {}, {} stage(s), {} job(s), {} trigger(s)",
+                file.display(),
+                config.version,
+                config.stages.len(),
+                jobs,
+                config.triggers.len()
+            );
+        }
+        PipelineCommands::Emit { file, format } => {
+            let config = load_pipeline(file)?;
+            let emitted = pipeline_source::to_string(&config, (*format).into())?;
+            // YAML already ends with a newline and JSON does not; end with exactly one.
+            println!("{}", emitted.trim_end_matches('\n'));
         }
     }
 
