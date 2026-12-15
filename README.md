@@ -266,7 +266,8 @@ ferrous-ci-cd run --format jsonl   # every event, one per line, then the result
 
 The run ID is printed on stderr (`run_id=<uuid>`) before the first job starts.
 Ctrl-C cancels the run gracefully (each running step's process group gets
-`SIGTERM`, then `SIGKILL` after 10 seconds); a second Ctrl-C kills at once.
+`SIGTERM`, then `SIGKILL` after 10 seconds); a second Ctrl-C kills at once,
+and a third exits without waiting (the run is then recorded as `interrupted`).
 Host execution is **not a sandbox**: commands run with your user's full access.
 
 Runs are recorded under `.ferrous/state/` (which ignores itself in Git) and

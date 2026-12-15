@@ -35,8 +35,9 @@ pub use super::use_cases::run_state::CancelOutcome;
 /// The domain types local clients render, re-exported so that presentation
 /// adapters depend on the application layer only (spec 01).
 pub use crate::domain::execution::{
+    run::AttemptRun,
     store::{LogRange, LogSlice, LogSliceRequest, MAX_LOG_SLICE_BYTES, MAX_TAIL_LINES},
-    CancellationToken, DefinitionIdentity, Diagnostic, JobStatus, OutputStream, Run,
+    CancelLevel, CancellationToken, DefinitionIdentity, Diagnostic, JobStatus, OutputStream, Run,
     RunEventRecord, RunEventType, RunId, RunState, Severity, StepRunStatus,
 };
 
@@ -115,8 +116,19 @@ impl Default for RunOptions {
 /// `definition_not_found` when the file does not exist;
 /// `invalid_definition` (with an `ir_invalid` diagnostic) when it has an
 /// unsupported extension, is not UTF-8, does not parse or does not validate;
-/// `state_io` when it cannot be read.
+/// `invalid_argument` when the path is a directory; `state_io` when it
+/// cannot be read.
 pub async fn read_definition(path: &Path) -> Result<(Vec<u8>, PipelineConfig), LocalError> {
+    // A directory is a mistaken argument, not a filesystem failure.
+    if tokio::fs::metadata(path).await.is_ok_and(|m| m.is_dir()) {
+        return Err(LocalError::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "pipeline definition '{}' is a directory, not a file",
+                path.display()
+            ),
+        ));
+    }
     let bytes = tokio::fs::read(path).await.map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             LocalError::new(
@@ -409,6 +421,19 @@ mod tests {
         write(dir.path(), ".ferrous/pipeline.json", "{}");
         let several = app.load_definition(None, dir.path()).await.unwrap_err();
         assert_eq!(several.code, ErrorCode::InvalidArgument);
+
+        let directory = app
+            .load_definition(Some(Path::new(".ferrous")), dir.path())
+            .await
+            .unwrap_err();
+        assert_eq!(directory.code, ErrorCode::InvalidArgument);
+        assert_eq!(
+            read_definition(&dir.path().join(".ferrous"))
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
 
         let outside = tempfile::tempdir().unwrap();
         write(outside.path(), "p.yaml", PIPELINE);

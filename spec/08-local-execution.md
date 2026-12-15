@@ -450,7 +450,8 @@ cancellation and policy blocks are never retried.
   tree: on Unix every step runs in its own process group, which receives
   SIGTERM, then SIGKILL after a 10 second grace period. Pending jobs become
   `skipped` with `run_cancelled`.
-- A second SIGINT to the CLI skips the grace period.
+- A second SIGINT to the CLI skips the grace period; a third ends the CLI
+  without waiting (#102, "Client contract").
 - When a step's shell exits (for any reason), every process still in the
   step's process group receives SIGKILL, so a background process started by a
   step (`server &`) never outlives it or holds its output pipes open. A process
@@ -719,14 +720,18 @@ commands are dispatched before, and never read, the server configuration.
 - `runs logs` defaults to the job's last attempt and, within it, to the first
   step that did not succeed, else the last step that ran; `--stream` defaults
   to `stdout` and the range to the first 1 MiB. Human output is the raw
-  (redacted) bytes.
+  (redacted) bytes. A `--step` the attempt does not have and a `--limit` of
+  0 are `invalid_argument`. With `--follow`, a job that has not started yet
+  is waited for while the run is not terminal.
 - `runs events --follow` resolves `latest` once and ends after the run is
   terminal (a run whose owner is gone is recovered as `interrupted`, which
   ends the follow too). `--follow` with `--format json` is `invalid_argument`.
 - `run` with `--format human` prints progress (one line per event) on stderr
   and a summary on stdout; with `json` and `jsonl` the run ID line is still on
   stderr. SIGINT and SIGTERM cancel the run gracefully; a second one cancels
-  immediately (no grace period).
+  immediately (no grace period); a third one ends the CLI at once with exit
+  130 without waiting for the run, which the next reader recovers as
+  `interrupted`.
 
 The inspect commands' JSON replies, other than the result and event
 documents, are versioned like them (additive changes keep the version):
