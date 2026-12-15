@@ -24,13 +24,24 @@ pub const DEFAULT_KILL_GRACE: Duration = Duration::from_secs(10);
 
 /// Default time to keep reading output after the step's process group is
 /// gone, for pipes held open by a process that left the group.
+///
+/// It is an idle timeout: while output is still being read or stored, the
+/// runner keeps waiting, up to [`DRAIN_PROGRESS_LIMIT`] times this value.
 pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How many drain timeouts the runner waits in total while the drain keeps
+/// making progress (a slow sink flushing the last buffered output), before it
+/// gives up on a process that left the group and keeps writing.
+pub const DRAIN_PROGRESS_LIMIT: u32 = 10;
 
 /// Runs steps as child processes of the current user.
 #[derive(Debug, Clone)]
 pub struct HostProcessRunner {
     shell: String,
+    // Only the Unix process supervisor reads these; Windows is deferred.
+    #[cfg_attr(not(unix), allow(dead_code))]
     kill_grace: Duration,
+    #[cfg_attr(not(unix), allow(dead_code))]
     drain_timeout: Duration,
 }
 
@@ -146,7 +157,7 @@ impl CommandRunner for HostProcessRunner {
 
 #[cfg(unix)]
 mod unix {
-    use super::HostProcessRunner;
+    use super::{HostProcessRunner, DRAIN_PROGRESS_LIMIT};
     use crate::domain::execution::{
         CancelLevel, CancellationToken, LogSummary, OutputChunk, OutputSink, OutputStream,
         StepOutcome, StepRequest, StepStatus,
@@ -198,6 +209,9 @@ mod unix {
     #[derive(Default)]
     struct StreamState {
         bytes: AtomicU64,
+        /// Incremented after every read and every sink write, so that the
+        /// drain timeout can tell a slow sink from a pipe nobody closes.
+        progress: AtomicU64,
         error: Mutex<Option<String>>,
     }
 
@@ -280,20 +294,8 @@ mod unix {
 
         let mut drains = pin!(async {
             tokio::join!(
-                drain(
-                    stdout,
-                    request.index,
-                    OutputStream::Stdout,
-                    output,
-                    &stdout_state
-                ),
-                drain(
-                    stderr,
-                    request.index,
-                    OutputStream::Stderr,
-                    output,
-                    &stderr_state
-                ),
+                drain(stdout, request, OutputStream::Stdout, output, &stdout_state),
+                drain(stderr, request, OutputStream::Stderr, output, &stderr_state),
             );
         });
         let mut drained = false;
@@ -312,15 +314,29 @@ mod unix {
         // left the signal fails with ESRCH. (A new process would have to reuse
         // the reaped leader's pid in between, which needs a full pid wrap.)
         drop(guard);
-        if !drained
-            && tokio::time::timeout(runner.drain_timeout, &mut drains)
-                .await
-                .is_err()
-        {
-            stdout_state.record_error(format!(
-                "output pipes still open {:?} after the step's process group ended (a process left the group); stopped reading",
-                runner.drain_timeout
-            ));
+        if !drained {
+            let progress = || {
+                stdout_state.progress.load(Ordering::Relaxed)
+                    + stderr_state.progress.load(Ordering::Relaxed)
+            };
+            let mut idle_windows_left = DRAIN_PROGRESS_LIMIT;
+            loop {
+                let before = progress();
+                if tokio::time::timeout(runner.drain_timeout, &mut drains)
+                    .await
+                    .is_ok()
+                {
+                    break;
+                }
+                idle_windows_left -= 1;
+                if progress() == before || idle_windows_left == 0 {
+                    stdout_state.record_error(format!(
+                        "output not finished {:?} after the step's process group ended (a process that left the group holds the pipes open, or the output sink is stalled); stopped reading",
+                        runner.drain_timeout * (DRAIN_PROGRESS_LIMIT - idle_windows_left)
+                    ));
+                    break;
+                }
+            }
         }
 
         let mut outcome = outcome_from(request, ending, &stdout_state, &stderr_state);
@@ -425,7 +441,7 @@ mod unix {
     /// forwarding chunks to the sink until it fails.
     async fn drain<R: AsyncRead + Unpin>(
         reader: Option<R>,
-        step: usize,
+        request: &StepRequest,
         stream: OutputStream,
         sink: &dyn OutputSink,
         state: &StreamState,
@@ -439,15 +455,19 @@ mod unix {
                 Ok(0) => return,
                 Ok(n) => {
                     state.bytes.fetch_add(n as u64, Ordering::Relaxed);
+                    state.progress.fetch_add(1, Ordering::Relaxed);
                     if !state.has_error() {
                         let chunk = OutputChunk {
-                            step,
+                            job: &request.job,
+                            attempt: request.attempt,
+                            step: request.index,
                             stream,
                             data: &buffer[..n],
                         };
                         if let Err(e) = sink.write(chunk).await {
                             state.record_error(format!("{stream:?}: {e}"));
                         }
+                        state.progress.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}

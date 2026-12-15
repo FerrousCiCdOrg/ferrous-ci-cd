@@ -106,6 +106,15 @@ pub enum PreflightRejection {
         /// 0-based command index.
         index: usize,
     },
+    /// An environment entry cannot be passed to a process: its name is
+    /// empty or contains `=` or a NUL byte, or its value contains a NUL byte.
+    #[error("job '{job}': environment variable '{name}' has an invalid name or value")]
+    InvalidEnvironment {
+        /// Job name.
+        job: String,
+        /// The variable name (with any NUL byte escaped).
+        name: String,
+    },
     /// Host execution is not supported on this platform (Windows is deferred).
     #[error("host execution is not supported on {platform}")]
     UnsupportedPlatform {
@@ -122,7 +131,9 @@ impl PreflightRejection {
             | Self::ImageOnlyJob { .. }
             | Self::UnsupportedShell { .. } => "unsupported_feature",
             Self::WorkingDirectoryOutsideWorkspace { .. } => "working_directory_outside_workspace",
-            Self::NoCommands { .. } | Self::InvalidCommand { .. } => "invalid_value",
+            Self::NoCommands { .. }
+            | Self::InvalidCommand { .. }
+            | Self::InvalidEnvironment { .. } => "invalid_value",
             Self::WorkspaceUnavailable { .. } => "state_io",
             Self::UnsupportedPlatform { .. } => "unsupported_platform",
         }
@@ -164,6 +175,16 @@ pub fn check_attempt(
     if let Some(index) = request.commands.iter().position(|c| c.contains('\0')) {
         return Err(PreflightRejection::InvalidCommand { job: job(), index });
     }
+    if let Some((name, _)) = request
+        .environment
+        .iter()
+        .find(|(name, value)| !is_valid_env_entry(name, value))
+    {
+        return Err(PreflightRejection::InvalidEnvironment {
+            job: job(),
+            name: name.escape_default().to_string(),
+        });
+    }
     if let Some(dir) = &request.working_directory {
         if !is_lexically_inside(dir) {
             return Err(PreflightRejection::WorkingDirectoryOutsideWorkspace {
@@ -173,6 +194,13 @@ pub fn check_attempt(
         }
     }
     Ok(())
+}
+
+/// Whether an environment entry can be passed to a process unchanged: a
+/// non-empty name without `=` or NUL, and a value without NUL (spec 08,
+/// supported IR subset, `environment`).
+fn is_valid_env_entry(name: &str, value: &str) -> bool {
+    !name.is_empty() && !name.contains(['=', '\0']) && !value.contains('\0')
 }
 
 /// Whether a relative path stays inside its root without following links:
@@ -276,6 +304,17 @@ mod tests {
                 .kind(),
             "working_directory_outside_workspace"
         );
+
+        for (name, value) in [("", "v"), ("A=B", "v"), ("A\0", "v"), ("OK", "v\0")] {
+            let mut r = request();
+            r.environment = vec![("FINE".into(), "x".into()), (name.into(), value.into())];
+            let err = check_attempt(&r, ExecutionOptions::default(), DEFAULT_SHELL).unwrap_err();
+            assert!(
+                matches!(err, PreflightRejection::InvalidEnvironment { .. }),
+                "{name:?}={value:?}"
+            );
+            assert_eq!(err.kind(), "invalid_value");
+        }
 
         let mut r = request();
         r.commands = vec!["echo ok".into(), "echo \0".into()];
