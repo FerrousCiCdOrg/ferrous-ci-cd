@@ -14,7 +14,7 @@ use std::fmt;
 use std::time::{Duration, SystemTime};
 
 /// Job status (spec 08, "Lifecycle"). `Interrupted` belongs to recovery
-/// (#100) and is not produced by the scheduler.
+/// (#100, the run aggregate) and is never produced by the scheduler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JobStatus {
@@ -36,6 +36,8 @@ pub enum JobStatus {
     Blocked,
     /// Ferrous failed around the job.
     Error,
+    /// Was running when the owning process disappeared (recovery only).
+    Interrupted,
 }
 
 impl JobStatus {
@@ -73,6 +75,7 @@ impl JobStatus {
             Self::Skipped => "skipped",
             Self::Blocked => "blocked",
             Self::Error => "error",
+            Self::Interrupted => "interrupted",
         }
     }
 }

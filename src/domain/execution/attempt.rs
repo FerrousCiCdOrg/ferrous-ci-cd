@@ -1,7 +1,7 @@
 //! Running one attempt of a job: its steps, sequentially.
 
 use super::cancel::CancellationToken;
-use super::output::OutputSink;
+use super::output::{OutputSink, StepEnd};
 use super::ports::CommandRunner;
 use super::preflight::{check_attempt, AttemptRequest, ExecutionOptions, PreflightRejection};
 use super::step::{StepOutcome, StepRequest, StepRequestParts, StepStatus};
@@ -84,37 +84,36 @@ pub async fn run_attempt(
     let mut status = AttemptStatus::Succeeded;
 
     for (index, command) in request.commands.iter().enumerate() {
-        if status != AttemptStatus::Succeeded {
-            steps.push(StepOutcome::not_started(index, command, StepStatus::NotRun));
-            continue;
-        }
-        if cancel.is_cancelled() {
+        let outcome = if status != AttemptStatus::Succeeded {
+            StepOutcome::not_started(index, command, StepStatus::NotRun)
+        } else if cancel.is_cancelled() {
             status = AttemptStatus::Cancelled;
-            steps.push(StepOutcome::not_started(index, command, StepStatus::NotRun));
-            continue;
+            StepOutcome::not_started(index, command, StepStatus::NotRun)
+        } else {
+            let remaining = request.timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                status = AttemptStatus::TimedOut;
+                StepOutcome::not_started(index, command, StepStatus::TimedOut)
+            } else {
+                let step = StepRequest::new(StepRequestParts {
+                    job: request.job.clone(),
+                    attempt: request.attempt,
+                    index,
+                    command: command.clone(),
+                    working_directory: working_directory.clone(),
+                    environment: step_environment(&request.environment, index),
+                    timeout: remaining,
+                    output_limits: request.output_limits,
+                });
+                let outcome = runner.run_step(&step, cancel, output).await;
+                status = attempt_status_after(&outcome);
+                outcome
+            }
+        };
+        let outcome = report_step_end(output, request, outcome).await;
+        if outcome.output_error.is_some() {
+            status = AttemptStatus::Error;
         }
-        let remaining = request.timeout.saturating_sub(start.elapsed());
-        if remaining.is_zero() {
-            status = AttemptStatus::TimedOut;
-            steps.push(StepOutcome::not_started(
-                index,
-                command,
-                StepStatus::TimedOut,
-            ));
-            continue;
-        }
-        let step = StepRequest::new(StepRequestParts {
-            job: request.job.clone(),
-            attempt: request.attempt,
-            index,
-            command: command.clone(),
-            working_directory: working_directory.clone(),
-            environment: step_environment(&request.environment, index),
-            timeout: remaining,
-            output_limits: request.output_limits,
-        });
-        let outcome = runner.run_step(&step, cancel, output).await;
-        status = attempt_status_after(&outcome);
         steps.push(outcome);
     }
 
@@ -132,6 +131,25 @@ pub async fn run_attempt(
 /// `FERROUS_STEP`, appended last so that nothing overrides it (spec 08,
 /// "Environment", level 6). The caller resolves every other level, including
 /// the other reserved variables, which are the same for all steps.
+/// Tell the sink that a step ended. A sink that cannot record the end (run
+/// state could not be written) sets the step's `output_error`, which ends the
+/// attempt with status `error` like any other lost output.
+async fn report_step_end(
+    output: &dyn OutputSink,
+    request: &AttemptRequest,
+    mut outcome: StepOutcome,
+) -> StepOutcome {
+    let end = StepEnd {
+        job: &request.job,
+        attempt: request.attempt,
+        outcome: &outcome,
+    };
+    if let Err(error) = output.step_finished(end).await {
+        outcome.output_error.get_or_insert(error.to_string());
+    }
+    outcome
+}
+
 fn step_environment(environment: &[(String, String)], index: usize) -> Vec<(String, String)> {
     let mut step = Vec::with_capacity(environment.len() + 1);
     step.extend_from_slice(environment);

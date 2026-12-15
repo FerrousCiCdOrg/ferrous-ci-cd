@@ -86,7 +86,7 @@ state directory, or any client format.
 | Layer | Owns | Owner leaf |
 |---|---|---|
 | Domain (`src/domain/execution/`, proposed) | `ExecutionPlan` and its builder; plan diagnostics; condition and status rules; `RunId`; the `Run` aggregate with `JobRun` / `StepRun` state machines; run events; environment precedence resolution; commit-readiness rule; source, definition and graph identity value objects; policy decision types | #99 (plan, scheduling rules), #100 (run aggregate, events), #101 (policy types), #103 (verdict rule) |
-| Domain ports (traits in `src/domain/execution/ports.rs`, proposed) | `CommandRunner`, `ExecutionObserver` (run transitions from the coordinator; #100 implements it), `RunRepository` (state, events, logs), `RunLock`, `WorkspaceInspector` (source identity), `SecretSource`, `TrustStore`, `Clock` | Each port is introduced by the leaf that first needs it |
+| Domain ports (traits in `src/domain/execution/ports.rs`, proposed) | `CommandRunner`, `ExecutionObserver` (run transitions from the coordinator; #100 implements it), `RunRepository` (state, events, logs) with its per-run owner handle `RunWriter`, `RunLock` (realized inside `RunRepository::create`, which holds the workspace lock while it checks and allocates), `WorkspaceInspector` (source identity), `SecretSource`, `TrustStore`, `Clock` | Each port is introduced by the leaf that first needs it |
 | Application (`src/application/use_cases/local_run.rs`, `src/application/dto/run.rs`, proposed) | Use cases: validate, plan, start, get, list, events-since, log slice, cancel, rerun, verdict; the coordinator that drives the scheduler over the ports; the versioned JSON DTOs below | #99 (coordinator), #100, #102, #103, #104 |
 | Infrastructure | `HostProcessRunner` (Tokio, process groups), `FileRunStore` under `.ferrous/state/`, workspace inspector (Git-aware, filesystem fallback), trust and authorization store in the user config directory, environment secret source | #98, #100, #101 |
 | Presentation | `ferrous-ci-cd run` and the inspect commands, the TUI, the stdio MCP server; all are adapters that render the same DTOs | #102, #105, #106 |
@@ -337,7 +337,8 @@ client through the same use case.
   and makes `changed_during_run` true; that is the intended signal, not an
   error.
   Symbolic links contribute their target string, not the target's content.
-- `dirty`: whether the working tree differs from `head`.
+- `dirty`: whether the working tree differs from `head` (tracked changes or
+  untracked, non-ignored files); always `false` without Git.
 
 The digest is computed when the run starts and again when it finishes. If they
 differ, the result records `source.changed_during_run: true` and the run cannot
@@ -348,8 +349,9 @@ be commit-ready. A source change is never a reason to stop a run.
 - `definition.path`: the definition file, relative to the workspace root.
 - `definition.file_digest`: `sha256:` of the file's bytes.
 - `definition.ir_digest`: `sha256:` of the canonical JSON IR (`pipeline emit
-  --format json`), which spec 07 guarantees is byte-stable. Two notations of
-  the same pipeline have the same `ir_digest`.
+  --format json`, without the trailing newline the CLI prints), which spec 07
+  guarantees is byte-stable. Two notations of the same pipeline have the same
+  `ir_digest`.
 - `plan.graph_digest`: `sha256:` of the canonical JSON of the **full** plan
   before job selection: jobs, steps, predecessor sets, conditions, resolved
   timeouts, retries, working directories and declared environments, and the
@@ -369,8 +371,8 @@ be commit-ready. A source change is never a reason to stop a run.
 
 | Run status | Meaning |
 |---|---|
-| `queued` | Run ID allocated and persisted; no job started |
-| `running` | At least one job started; not all terminal |
+| `queued` | Run ID allocated and persisted; the coordinator has not started |
+| `running` | The coordinator passed its run-level checks (`run.started`); not every job is terminal. A run whose jobs are all skipped still passes through `running` |
 | `succeeded` | Terminal. No job `failed`, `timed_out`, `cancelled` or `error` |
 | `failed` | Terminal. At least one job `failed`, `timed_out` or `error` |
 | `cancelled` | Terminal. Cancellation was requested and took effect before the run finished otherwise |
@@ -434,7 +436,10 @@ cancellation and policy blocks are never retried.
 
 - Cancellation is requested by SIGINT/SIGTERM to the owning CLI process, or by
   any client through the cancel use case, which records a cancel request in the
-  run's state. The owner must observe a recorded request within 1 second.
+  run's state (a `cancel` marker file in the run's directory). The owner must
+  observe a recorded request within 1 second; it polls every 250 ms. The
+  cancel use case recovers a run whose owner is gone instead (it becomes
+  `interrupted`).
   Cancel is idempotent; cancelling a terminal run reports its existing terminal
   status and is not an error.
 - On cancellation or timeout the runner terminates the step's whole process
@@ -595,8 +600,22 @@ Clients (TUI, MCP, `run --format jsonl`) read events from a cursor:
   `job.skipped`, `job.blocked`, `attempt.started`, `step.started`,
   `step.finished`, `diagnostic` (warnings attached to the run). Recovery
   ([Interruption](#interruption-and-recovery)) appends `step.finished` and
-  `job.finished` with status `interrupted` for whatever was running, then
-  `run.interrupted`; `run.interrupted` is the run's last event.
+  `job.finished` with status `interrupted` for whatever was running,
+  `job.skipped` (`run_cancelled`) for pending jobs, then `run.interrupted`;
+  `run.interrupted` is the run's last event.
+- A job that never started ends with `job.skipped` or `job.blocked`; a job
+  that started ends with `job.finished`. Every step of an attempt ends with
+  one `step.finished`, including steps that were never spawned (`not_run`,
+  or `timed_out` with no time left); `step.started` is appended once the
+  step's process exists. A step's `step.finished` always precedes the next
+  step's `step.started`. The runner reports both through the `OutputSink`
+  step hooks (`step_started` after the spawn, with the process group ID;
+  `step_finished` from `run_attempt` once the step's output is complete), so
+  they are recorded live rather than when the attempt ends. *(#100.)*
+- When the final state write fails, the run ends `error`
+  ([Persistence](#persistence)); if the failed write was the snapshot after
+  `run.finished` had been appended, a second `run.finished` with status
+  `error` follows it. The last `run.finished` is the run's outcome.
 - The number of events in a run is bounded by the plan (a fixed number per
   run, job, attempt and step, plus the plan's warnings). A non-following read
   returns at most `limit` events (default and maximum 1000) and the `seq` to
@@ -622,10 +641,20 @@ Clients (TUI, MCP, `run --format jsonl`) read events from a cursor:
   it (after redaction), not of the stored file: a request that starts inside a
   dropped middle returns no data, `dropped: true` and a `next_offset` at the
   first retained byte after the gap.
+- A `tail_lines` reply also carries `first_line`, the 1-based number of its
+  first line within the **stored** stream (lines in a dropped middle are not
+  counted). The failure excerpt's `from_line` uses the same numbering.
+- Storage: each stream is stored as segment files named by their stream
+  offset; the head segment is never deleted, a tail segment is deleted once it
+  lies entirely before the last `tail_bytes`, and the newest segment is always
+  kept, so a reader derives the stream's total and the retained window from
+  the file names alone and takes no lock. Disk use per stream stays below
+  head + tail + one segment (at most 1 MiB): 9 MiB with the defaults.
 - Retention: the newest 50 runs per workspace are kept by default; older runs
   are pruned when a new run is created. Pruning never removes a non-terminal
-  run. Disk use is therefore bounded by runs × steps × attempts × 16 MiB; a
-  size-based limit on `.ferrous/state/` is Optional (#100).
+  run. Disk use is therefore bounded by runs × steps × attempts × 2 streams ×
+  9 MiB; a size-based limit on `.ferrous/state/` is Optional (#100, not
+  implemented).
 
 ## Error document
 
@@ -887,6 +916,52 @@ Run state is stored without any service (#100):
 - Disk errors are returned with context (`state_io`) and end the run with status
   `error`; they are never swallowed.
 
+### File layout and durability (#100)
+
+```text
+.ferrous/state/
+  .gitignore           "*"
+  workspace.lock       the workspace-level RunLock (held only while a run is allocated)
+  runs/<run-id>/
+    owner.lock         the owner's exclusive OS lock; content: { pid, host, started_at }
+    run.json           the ferrous.run-result/v1 snapshot
+    events.jsonl       ferrous.run-event/v1, one per line
+    cancel             cancel request marker
+    logs/<job-key>-<attempt>-<step>/{stdout,stderr}.<offset>
+```
+
+- Locks are OS file locks (`flock` on Unix, `LockFileEx` on Windows), which
+  the kernel releases when the owner dies. A reader probes the owner lock of a
+  non-terminal run (taking it for an instant if it is free) and never holds it;
+  terminal runs are read without probing.
+- `run.json` is always replaced through a temporary file and an atomic rename,
+  so no reader sees a partial snapshot. A **terminal** snapshot, the cancel
+  marker and `.gitignore` are also durable (file `fsync` before the rename,
+  directory `fsync` after it). Intermediate snapshots are not synced: a process
+  crash, the case recovery handles, loses nothing that reached the page cache,
+  and an `fsync` per transition stalls output capture on slow disks
+  (`F_FULLFSYNC` on macOS). After a power loss, a snapshot that cannot be
+  parsed is reported as `state_io` for that run and skipped when listing.
+- An event batch is appended with one write; on failure the file is truncated
+  back to its previous length, so a retry continues a clean log. The events
+  file is synced when the owner releases the run.
+- A run refused by the run-level checks (platform, workspace root, working
+  directories) after it was queued is recorded `error` with the reason;
+  nothing was spawned.
+- **A failed final write.** The recorder appends `run.finished` and then saves
+  the terminal snapshot. If either fails, the observer error makes the
+  coordinator end the run `error`, and the owner persists status `error` once
+  more (allowed over a terminal status it could not persist, since `error`
+  has the highest precedence). If that write fails too, the owner releases
+  the lock and returns `state_io`; the next reader recovers the run as
+  `interrupted`.
+- Redaction ([Secrets](#secrets-and-redaction)) is applied by the application
+  before anything reaches the store: output by a streaming redactor per
+  stream, documents and events on their free-text fields only (`command`,
+  `commands`, `error`, `output_error`, `message`, excerpt `lines`), so a secret
+  that happens to equal a status name cannot corrupt a document. Documents
+  returned to the starting client are redacted the same way.
+
 ## Decisions
 
 Each decision records the question from the PR #84 review or #97 and the reason.
@@ -973,6 +1048,8 @@ this contract does not edit them.
 ## Version Information
 
 - **Document Version**: 1.0.0
-- **Last Updated**: 2026-12-15 (#99: scheduler clarifications)
+- **Last Updated**: 2026-12-15 (#100: run state clarifications — `running`
+  starts at `run.started`, event types per job and step, the final-write
+  failure outcome, file layout and durability, log segments, `first_line`)
 - **Target System Version**: 0.1.0
 - **Plan semantics**: 1

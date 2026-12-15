@@ -160,7 +160,7 @@ mod unix {
     use super::{HostProcessRunner, DRAIN_PROGRESS_LIMIT};
     use crate::domain::execution::{
         CancelLevel, CancellationToken, LogSummary, OutputChunk, OutputSink, OutputStream,
-        StepOutcome, StepRequest, StepStatus,
+        StepOutcome, StepRequest, StepStart, StepStatus,
     };
     use std::os::unix::process::ExitStatusExt;
     use std::pin::pin;
@@ -292,6 +292,7 @@ mod unix {
 
         let stdout_state = StreamState::default();
         let stderr_state = StreamState::default();
+        report_start(request, pid, output, &stdout_state).await;
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
 
@@ -346,6 +347,27 @@ mod unix {
         outcome.started_at = started_at;
         outcome.duration = start.elapsed();
         outcome
+    }
+
+    /// Tell the sink the step's process exists. The group ID equals the
+    /// leader's pid (`process_group(0)`); run state records it for
+    /// `possibly_orphaned`. A sink that cannot record the start fails the
+    /// step's output like a failed write.
+    async fn report_start(
+        request: &StepRequest,
+        pid: libc::pid_t,
+        output: &dyn OutputSink,
+        state: &StreamState,
+    ) {
+        let start = StepStart {
+            job: request.job(),
+            attempt: request.attempt(),
+            step: request.index(),
+            process_group: u32::try_from(pid).ok(),
+        };
+        if let Err(error) = output.step_started(start).await {
+            state.record_error(error.to_string());
+        }
     }
 
     /// Turn the process ending and the stream counters into a step outcome.
