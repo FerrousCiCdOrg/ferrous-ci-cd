@@ -200,6 +200,7 @@ impl Error {
     }
 
     /// Add context to an error
+    #[must_use]
     pub fn context(self, context: impl Into<String>) -> Self {
         Error::WithContext {
             context: context.into(),
@@ -258,7 +259,7 @@ impl<T> ResultExt<T> for Result<T> {
     }
 }
 
-/// Convert from anyhow::Error
+/// Convert from `anyhow::Error`
 impl From<anyhow::Error> for Error {
     fn from(err: anyhow::Error) -> Self {
         Error::Internal(err.to_string())
@@ -268,7 +269,7 @@ impl From<anyhow::Error> for Error {
 // Note: Database-specific error conversions are commented out
 // Uncomment and enable the corresponding features when needed
 
-// /// Convert from sqlx::Error
+// /// Convert from `sqlx::Error`
 // #[cfg(feature = "sqlx")]
 // impl From<sqlx::Error> for Error {
 //     fn from(err: sqlx::Error) -> Self {
@@ -287,7 +288,7 @@ impl From<anyhow::Error> for Error {
 //     }
 // }
 
-// /// Convert from diesel::result::Error
+// /// Convert from `diesel::result::Error`
 // #[cfg(feature = "diesel")]
 // impl From<diesel::result::Error> for Error {
 //     fn from(err: diesel::result::Error) -> Self {
@@ -300,21 +301,21 @@ impl From<anyhow::Error> for Error {
 //     }
 // }
 
-/// Convert from git2::Error
+/// Convert from `git2::Error`
 impl From<git2::Error> for Error {
     fn from(err: git2::Error) -> Self {
         Error::Git(err.to_string())
     }
 }
 
-/// Convert from serde_json::Error
+/// Convert from `serde_json::Error`
 impl From<serde_json::Error> for Error {
     fn from(err: serde_json::Error) -> Self {
         Error::Serialization(err.to_string())
     }
 }
 
-/// Convert from serde_yaml::Error
+/// Convert from `serde_yaml::Error`
 impl From<serde_yaml::Error> for Error {
     fn from(err: serde_yaml::Error) -> Self {
         Error::Serialization(err.to_string())

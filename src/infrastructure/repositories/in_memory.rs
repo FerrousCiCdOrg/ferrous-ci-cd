@@ -24,6 +24,12 @@ pub struct InMemoryPipelineRepository {
     pipelines: Arc<RwLock<HashMap<String, Pipeline>>>,
 }
 
+impl Default for InMemoryPipelineRepository {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl InMemoryPipelineRepository {
     pub fn new() -> Self {
         Self {
@@ -92,6 +98,12 @@ pub struct InMemoryBuildRepository {
     builds: Arc<RwLock<HashMap<String, Build>>>,
 }
 
+impl Default for InMemoryBuildRepository {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl InMemoryBuildRepository {
     pub fn new() -> Self {
         Self {
@@ -151,7 +163,7 @@ impl BuildRepository for InMemoryBuildRepository {
         let max_number = builds
             .values()
             .filter(|b| b.pipeline_id() == pipeline_id)
-            .map(|b| b.number())
+            .map(Build::number)
             .max()
             .unwrap_or(0);
         Ok(max_number + 1)
@@ -176,6 +188,12 @@ impl BuildRepository for InMemoryBuildRepository {
 /// In-memory agent repository
 pub struct InMemoryAgentRepository {
     agents: Arc<RwLock<HashMap<String, Agent>>>,
+}
+
+impl Default for InMemoryAgentRepository {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl InMemoryAgentRepository {

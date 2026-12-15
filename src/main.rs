@@ -202,7 +202,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     // Initialize the system
-    init().await?;
+    init()?;
 
     // Set verbosity
     let log_level = match cli.verbose {

@@ -76,7 +76,7 @@ pub struct AgentPlatform {
     /// OS version
     pub os_version: String,
 
-    /// Architecture (x86_64, arm64, etc.)
+    /// Architecture (`x86_64`, `arm64`, etc.)
     pub architecture: String,
 
     /// CPU cores
@@ -225,7 +225,7 @@ impl Agent {
 
     /// Check if agent has a label
     pub fn has_label(&self, key: &str, value: &str) -> bool {
-        self.labels.get(key).map_or(false, |v| v == value)
+        self.labels.get(key).is_some_and(|v| v == value)
     }
 
     /// Check if agent is considered dead (no heartbeat for a long time)
