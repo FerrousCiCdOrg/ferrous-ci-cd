@@ -80,7 +80,6 @@ mod tests {
         let id = BuildId::new();
         let displayed = format!("{id}");
 
-        assert!(!displayed.is_empty());
         assert_eq!(displayed.len(), 36); // UUID string length
     }
 }
