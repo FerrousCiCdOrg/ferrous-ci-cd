@@ -55,8 +55,8 @@ impl AttemptOutcome {
 
 /// Run one attempt of a job.
 ///
-/// Every preflight check (platform, image, shell, commands, working directory
-/// lexically and through symbolic links) runs first; a rejection returns
+/// Every preflight check (platform, image, shell, commands, environment,
+/// working directory lexically and through symbolic links) runs first; a rejection returns
 /// `Err` and nothing is spawned. Then each command runs as its own step, in
 /// order, under the job's timeout (shared by all steps of the attempt). The
 /// first step that does not succeed ends the attempt and the remaining steps
@@ -117,7 +117,7 @@ pub async fn run_attempt(
             index,
             command: command.clone(),
             working_directory: working_directory.clone(),
-            environment: request.environment.clone(),
+            environment: step_environment(&request.environment, index),
             timeout: remaining,
             output_limits: request.output_limits,
         };
@@ -135,6 +135,20 @@ pub async fn run_attempt(
         duration: start.elapsed(),
     })
 }
+
+/// The attempt's environment plus the per-step reserved variable
+/// `FERROUS_STEP`, appended last so that nothing overrides it (spec 08,
+/// "Environment", level 6). The caller resolves every other level, including
+/// the other reserved variables, which are the same for all steps.
+fn step_environment(environment: &[(String, String)], index: usize) -> Vec<(String, String)> {
+    let mut step = Vec::with_capacity(environment.len() + 1);
+    step.extend_from_slice(environment);
+    step.push((STEP_ENV.to_string(), index.to_string()));
+    step
+}
+
+/// Name of the reserved variable holding the 0-based step index.
+pub const STEP_ENV: &str = "FERROUS_STEP";
 
 fn attempt_status_after(step: &StepOutcome) -> AttemptStatus {
     if step.output_error.is_some() {
@@ -282,6 +296,17 @@ mod tests {
             assert_eq!(outcome.status, expected, "{command}");
             assert_eq!(outcome.steps[1].status, StepStatus::NotRun);
         }
+    }
+
+    #[test]
+    fn each_step_gets_its_own_ferrous_step_last() {
+        let env = vec![(STEP_ENV.to_string(), "spoofed".to_string())];
+        let step = step_environment(&env, 2);
+        assert_eq!(
+            step.last(),
+            Some(&(STEP_ENV.to_string(), "2".to_string())),
+            "the reserved value comes last and wins"
+        );
     }
 
     #[tokio::test]

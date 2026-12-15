@@ -23,7 +23,7 @@ pub mod ports;
 pub mod preflight;
 pub mod step;
 
-pub use attempt::{run_attempt, AttemptOutcome, AttemptStatus};
+pub use attempt::{run_attempt, AttemptOutcome, AttemptStatus, STEP_ENV};
 pub use cancel::{CancelLevel, CancellationToken};
 pub use output::{
     BoundedLog, BoundedOutput, DiscardOutput, OutputChunk, OutputSink, OutputSinkError,

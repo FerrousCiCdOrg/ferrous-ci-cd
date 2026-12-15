@@ -25,6 +25,10 @@ pub enum OutputStream {
 /// One chunk of output, in the order the step wrote it to its stream.
 #[derive(Debug, Clone, Copy)]
 pub struct OutputChunk<'a> {
+    /// Name of the job the step belongs to.
+    pub job: &'a str,
+    /// 1-based attempt number.
+    pub attempt: u32,
     /// 0-based index of the step within its job.
     pub step: usize,
     /// The stream the bytes were read from.
@@ -146,6 +150,11 @@ impl BoundedLog {
 }
 
 /// A sink that keeps every step's streams in [`BoundedLog`]s.
+///
+/// Logs are keyed by step index and stream only, so use one sink per job
+/// attempt: chunks of another job or attempt would be merged into the same
+/// logs. A sink shared across jobs or attempts must key by
+/// [`OutputChunk::job`] and [`OutputChunk::attempt`] as well.
 #[derive(Debug)]
 pub struct BoundedOutput {
     limits: OutputLimits,
@@ -251,6 +260,8 @@ mod tests {
     async fn bounded_output_separates_steps_and_streams() {
         let sink = BoundedOutput::new(limits(16, 16));
         sink.write(OutputChunk {
+            job: "job",
+            attempt: 1,
             step: 0,
             stream: OutputStream::Stdout,
             data: b"out",
@@ -258,6 +269,8 @@ mod tests {
         .await
         .unwrap();
         sink.write(OutputChunk {
+            job: "job",
+            attempt: 1,
             step: 1,
             stream: OutputStream::Stderr,
             data: b"err",

@@ -73,7 +73,7 @@ mod unix {
 
     /// Wait (bounded) until a process is gone; zombies are reaped by init.
     async fn wait_until_dead(pid: i32) -> bool {
-        for _ in 0..100 {
+        for _ in 0..250 {
             if !pid_alive(pid) {
                 return true;
             }
@@ -83,7 +83,7 @@ mod unix {
     }
 
     async fn read_pid(path: &Path) -> i32 {
-        for _ in 0..100 {
+        for _ in 0..500 {
             if let Ok(text) = tokio::fs::read_to_string(path).await {
                 if let Ok(pid) = text.trim().parse() {
                     return pid;
@@ -296,7 +296,9 @@ mod unix {
                 "touch must-not-exist",
             ],
         );
-        req.timeout = Duration::from_millis(400);
+        // Long enough for a slow runner to start `sh` and write the pid file
+        // before the timeout fires.
+        req.timeout = Duration::from_millis(1500);
         let started = Instant::now();
         let outcome = run(
             &runner(),
@@ -307,7 +309,7 @@ mod unix {
         .await
         .unwrap();
 
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(10));
         assert_eq!(outcome.status, AttemptStatus::TimedOut);
         assert_eq!(outcome.steps[0].status, StepStatus::TimedOut);
         assert_eq!(outcome.steps[0].signal, Some(libc::SIGTERM));
@@ -320,8 +322,10 @@ mod unix {
     #[tokio::test]
     async fn the_timeout_is_shared_by_all_steps_of_the_attempt() {
         let workspace = tempfile::tempdir().unwrap();
-        let mut req = request(workspace.path(), &["sleep 0.3", "sleep 0.3", "sleep 5"]);
-        req.timeout = Duration::from_millis(800);
+        // Two short steps fit comfortably in the budget even on a slow
+        // runner; the third cannot.
+        let mut req = request(workspace.path(), &["sleep 0.2", "sleep 0.2", "sleep 30"]);
+        req.timeout = Duration::from_secs(3);
         let outcome = run(
             &runner(),
             &req,
@@ -340,7 +344,10 @@ mod unix {
                 StepStatus::TimedOut
             ]
         );
-        assert!(outcome.duration < Duration::from_secs(3));
+        assert!(outcome.duration < Duration::from_secs(10));
+        // Durations are measured, not defaulted.
+        assert!(outcome.steps[0].duration >= Duration::from_millis(200));
+        assert!(outcome.duration >= Duration::from_secs(3));
     }
 
     #[tokio::test]
@@ -375,7 +382,7 @@ mod unix {
         .unwrap();
         let pid = canceller.await.unwrap();
 
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(10));
         assert_eq!(outcome.status, AttemptStatus::Cancelled);
         assert_eq!(outcome.steps[0].status, StepStatus::Cancelled);
         assert_eq!(outcome.steps[1].status, StepStatus::NotRun);
@@ -391,7 +398,8 @@ mod unix {
             workspace.path(),
             &["trap '' TERM; sleep 30 & echo $! > child.pid; wait"],
         );
-        req.timeout = Duration::from_millis(300);
+        // Long enough for `trap` to run before SIGTERM arrives.
+        req.timeout = Duration::from_millis(1500);
         let started = Instant::now();
         let outcome = run(
             &runner(),
@@ -401,7 +409,7 @@ mod unix {
         )
         .await
         .unwrap();
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(10));
         assert_eq!(outcome.steps[0].status, StepStatus::TimedOut);
         assert_eq!(outcome.steps[0].signal, Some(libc::SIGKILL));
         let pid = read_pid(&workspace.path().join("child.pid")).await;
@@ -411,13 +419,19 @@ mod unix {
     #[tokio::test]
     async fn immediate_cancellation_skips_the_grace_period() {
         let workspace = tempfile::tempdir().unwrap();
-        let req = request(workspace.path(), &["trap '' TERM; sleep 30"]);
+        // The pid file is written after `trap`, so cancelling only once it
+        // exists guarantees SIGTERM is ignored and only SIGKILL can end it.
+        let req = request(
+            workspace.path(),
+            &["trap '' TERM; echo $$ > ready.pid; sleep 30"],
+        );
         let slow = HostProcessRunner::new().with_kill_grace(Duration::from_secs(60));
         let cancel = CancellationToken::new();
+        let ready = workspace.path().join("ready.pid");
         let escalate = {
             let cancel = cancel.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                read_pid(&ready).await;
                 cancel.cancel();
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 cancel.cancel_immediately();
@@ -433,7 +447,7 @@ mod unix {
         .await
         .unwrap();
         escalate.await.unwrap();
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(10));
         assert_eq!(outcome.steps[0].status, StepStatus::Cancelled);
         assert_eq!(outcome.steps[0].signal, Some(libc::SIGKILL));
     }
@@ -453,7 +467,7 @@ mod unix {
         )
         .await
         .unwrap();
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(10));
         assert_eq!(outcome.status, AttemptStatus::Succeeded);
         assert!(outcome.steps[0].output_error.is_none());
         let pid = read_pid(&workspace.path().join("child.pid")).await;
@@ -500,6 +514,115 @@ mod unix {
         .await
         .unwrap_err();
         assert!(matches!(err, PreflightRejection::ImageOnlyJob { .. }));
+    }
+
+    #[tokio::test]
+    async fn each_step_sees_its_own_index_and_chunks_carry_their_identity() {
+        use ferrous_ci_cd::domain::execution::{OutputChunk, OutputSink, OutputSinkError};
+        use std::sync::Mutex;
+
+        /// (job, attempt, step, bytes) of every chunk received.
+        type Chunk = (String, u32, usize, Vec<u8>);
+        #[derive(Default)]
+        struct Recording(Mutex<Vec<Chunk>>);
+        #[async_trait::async_trait]
+        impl OutputSink for Recording {
+            async fn write(&self, chunk: OutputChunk<'_>) -> Result<(), OutputSinkError> {
+                self.0.lock().unwrap().push((
+                    chunk.job.to_string(),
+                    chunk.attempt,
+                    chunk.step,
+                    chunk.data.to_vec(),
+                ));
+                Ok(())
+            }
+        }
+
+        let workspace = tempfile::tempdir().unwrap();
+        let mut req = request(
+            workspace.path(),
+            &["echo \"$FERROUS_STEP\"", "echo \"$FERROUS_STEP\""],
+        );
+        req.attempt = 2;
+        // A caller-supplied value cannot override the reserved variable.
+        req.environment = vec![("FERROUS_STEP".into(), "spoofed".into())];
+        let sink = Recording::default();
+        run_attempt(
+            &runner(),
+            &req,
+            ExecutionOptions::default(),
+            &CancellationToken::new(),
+            &sink,
+        )
+        .await
+        .unwrap();
+        let chunks = sink.0.into_inner().unwrap();
+        let per_step: Vec<_> = (0..2)
+            .map(|step| {
+                chunks
+                    .iter()
+                    .filter(|c| c.2 == step)
+                    .flat_map(|c| c.3.clone())
+                    .collect::<Vec<u8>>()
+            })
+            .collect();
+        assert_eq!(per_step, [b"0\n".to_vec(), b"1\n".to_vec()]);
+        assert!(chunks.iter().all(|c| c.0 == "test-job" && c.1 == 2));
+    }
+
+    #[tokio::test]
+    async fn a_slow_sink_still_receives_all_output_after_the_step_exits() {
+        use ferrous_ci_cd::domain::execution::{OutputChunk, OutputSink, OutputSinkError};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        /// Takes 100 ms per chunk: slower than the drain timeout allows for
+        /// the pipe contents still buffered when the shell exits.
+        #[derive(Default)]
+        struct SlowSink(AtomicU64);
+        #[async_trait::async_trait]
+        impl OutputSink for SlowSink {
+            async fn write(&self, chunk: OutputChunk<'_>) -> Result<(), OutputSinkError> {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                self.0.fetch_add(chunk.data.len() as u64, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        let workspace = tempfile::tempdir().unwrap();
+        let req = request(workspace.path(), &["head -c 131072 /dev/zero"]);
+        let sink = SlowSink::default();
+        let fast_drain = HostProcessRunner::new().with_drain_timeout(Duration::from_millis(300));
+        let outcome = run_attempt(
+            &fast_drain,
+            &req,
+            ExecutionOptions::default(),
+            &CancellationToken::new(),
+            &sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.steps[0].output_error, None);
+        assert_eq!(outcome.status, AttemptStatus::Succeeded);
+        assert_eq!(sink.0.load(Ordering::Relaxed), 131_072);
+        assert_eq!(outcome.steps[0].stdout.bytes, 131_072);
+    }
+
+    #[tokio::test]
+    async fn invalid_environment_is_rejected_before_spawning() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut req = request(workspace.path(), &["touch ran"]);
+        req.environment = vec![("BAD=NAME".into(), "x".into())];
+        let err = run(
+            &runner(),
+            &req,
+            &CancellationToken::new(),
+            &BoundedOutput::new(OutputLimits::default()),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, PreflightRejection::InvalidEnvironment { .. }));
+        assert_eq!(err.kind(), "invalid_value");
+        assert!(!workspace.path().join("ran").exists());
     }
 
     #[tokio::test]

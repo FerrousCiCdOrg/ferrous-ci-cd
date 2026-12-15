@@ -746,8 +746,10 @@ interpolation, although the shell may.
 - The working directory is the workspace root joined with
   `job.working_directory`. The plan rejects absolute paths and paths that leave
   the root lexically (`..`); before spawning, the runner resolves the path and
-  rejects it if it does not exist or resolves outside the root through a
-  symbolic link. This is a configuration check, not confinement.
+  rejects it if it resolves outside the root through a symbolic link. A
+  directory that does not exist is not a preflight rejection: the job's first
+  step ends `spawn_failed` with the OS error (see step statuses). This is a
+  configuration check, not confinement.
 - First-release platforms: Linux and macOS (Gate). On other platforms `run`
   fails with `unsupported_platform` before anything is spawned. The IR has no
   `shell` field; selecting a shell is a follow-up.
