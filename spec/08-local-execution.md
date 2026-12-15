@@ -22,6 +22,13 @@ does not define a second loader, parser or DSL: every front-end lowers to the
 IR, and local execution starts from a `PipelineConfig` that has already passed
 `PipelineConfig::validate`.
 
+**Prerequisite.** This contract assumes PR #84 has merged: spec 07, the
+pipeline-wide graph checks in `PipelineConfig::validate` (unique job names,
+known, non-self and non-later-stage `needs`, no cycles), and
+`pipeline emit --format json`. `main` before #84 has none of them, and no
+execution leaf may start from it; a plan builder that ran on the older
+`validate` could hang on a cycle or an unknown `needs`.
+
 ### Release classification
 
 Every rule below is marked with one of:
@@ -86,7 +93,12 @@ state directory, or any client format.
 
 Port traits live in the domain, like the existing repository interfaces, so that
 infrastructure implements domain interfaces only and never depends on the
-application layer. Local composition (choosing `HostProcessRunner`,
+application layer. They are the "application ports" of #97 in the sense of
+ports the application drives; they are placed in the domain because spec 01
+already puts repository interfaces there. A port signature uses only domain
+types and standard types (no Tokio process or file handle types); for example,
+`CommandRunner` takes a step description and returns its outcome plus a stream
+of output chunks. Local composition (choosing `HostProcessRunner`,
 `FileRunStore` and so on) happens in a local composition root next to
 `Application::new`, under the same composition-root exception the architecture
 specification already grants; it must not load the server configuration
@@ -167,16 +179,23 @@ otherwise supports.
 | `when.branch` | A branch name, or a glob where `*` matches any run of characters (including `/`) and `?` one character | Matched against the workspace's current branch. With no branch (detached `HEAD`, no Git) it evaluates to false. |
 | `when.status` | `success` (default), `failure`, `always` | Evaluated against the job's upstream outcome, below. |
 
-The **upstream outcome** of a job is `failure` if any predecessor ended
-`failed`, `timed_out` or `error`, or was `skipped` with reason
-`dependency_failed`; otherwise it is `success`. Then:
+The **upstream outcome** of a job is `failure` if any of its **transitive**
+predecessors (every job it depends on directly or indirectly, through barriers,
+sequential edges and `needs`) ended `failed`, `timed_out` or `error`; otherwise
+it is `success`. Looking at all ancestors, not only direct predecessors, keeps a
+failure visible past a stage that only holds a `failure` or `always` job: in
+`build` (fails) → `report` (`status: failure`, succeeds) → `deploy`, `deploy`
+is skipped with `dependency_failed`. Then:
 
 - `success`: run on a success outcome; otherwise skip with `dependency_failed`.
 - `failure`: run on a failure outcome; otherwise skip with `condition_false`.
 - `always`: run on either outcome.
 
 A job whose `branch` or `event` condition is false is skipped with
-`condition_false`, whatever its upstream outcome. After a run is cancelled, no
+`condition_false`, whatever its upstream outcome. A job with a `blocked`
+predecessor (direct or transitive) does not start: it is skipped with
+`dependency_blocked`, because whatever it checks after a deployment that never
+happened would be meaningless. After a run is cancelled, no
 further job starts, including `always` jobs (cleanup-on-cancel is deferred). A
 job that ran because of `failure` or `always` does not turn a failed run into a
 successful one.
@@ -211,10 +230,10 @@ with a warning because ignoring it cannot change an outcome.
 |---|---|---|
 | `version` | Supported (`"1.0"`) | other value: `unsupported_version` error |
 | `triggers` | Not used locally; see [Decision D3](#decisions) | none |
-| `environment` (pipeline, job) | Supported, see [Environment](#environment) | `FERROUS_*` key: `reserved_env` error |
+| `environment` (pipeline, job) | Supported, see [Environment](#environment) | `FERROUS_*` key: `reserved_env` error; empty key, or a key or value containing `=` (key only) or NUL: `invalid_value` error |
 | `notifications` | Never sent from a local run | `ignored_field` warning |
 | `stage.parallel`, `stage.when`, `job.when` | Supported | bad value: `invalid_value` error |
-| `job.commands` | Supported, one step per command | — |
+| `job.commands` | Supported, one step per command | a command containing NUL: `invalid_value` error |
 | `job.needs` | Supported | `needs_forward_in_sequential_stage` error |
 | `job.working_directory` | Supported, relative to the workspace root | absolute or escaping path: `working_directory_outside_workspace` error |
 | `job.timeout` | Supported, seconds per attempt; default 3600 | `0`: `invalid_value` error |
@@ -247,7 +266,7 @@ Validation and planning return a list of diagnostics, never just the first:
   `message`. First-release kinds: `ir_invalid`, `unsupported_version`,
   `unsupported_feature`, `invalid_value`, `needs_forward_in_sequential_stage`,
   `working_directory_outside_workspace`, `reserved_env`, `secret_env_conflict`,
-  `ignored_field`, `image_ignored`, `unknown_job_selected`.
+  `secret_too_short`, `ignored_field`, `image_ignored`, `unknown_job_selected`.
 - `path`: a JSON Pointer (RFC 6901) into the IR as emitted by
   `pipeline emit --format json`, so it is the same whichever notation the author
   used. Omitted when the diagnostic is not about one location.
@@ -272,6 +291,16 @@ IR (see [Follow-ups](#follow-ups-for-the-ir)).
   command string is recorded verbatim.
 - **Attempt**: 1-based; attempts beyond 1 exist only with `retry`.
 
+### Workspace
+
+The **workspace root** is the top level of the Git working tree that contains
+the current directory (a linked worktree is its own workspace), or the current
+directory when there is no Git working tree. Every per-workspace rule (one
+active run, retention, trust, `latest`) is keyed by its canonical absolute
+path. The definition file given to `run` must be inside the workspace root;
+when none is given, the default lookup is defined by #102 and shared by every
+client through the same use case.
+
 ### Source identity
 
 `source` describes exactly what the run executed against:
@@ -283,7 +312,12 @@ IR (see [Follow-ups](#follow-ups-for-the-ir)).
   sha256 of content)` for every file in the working tree: with Git, every
   tracked file plus every untracked file that is not ignored, as the working
   tree holds it (**uncommitted changes included**); without Git, every regular
-  file under the root. `.git/` and `.ferrous/state/` are always excluded.
+  file under the root except those matched by `.gitignore` files, read with
+  Git's rules. `.git/` and `.ferrous/state/` are always excluded. Files are
+  hashed as streams, never loaded whole. A build that writes non-ignored files
+  (for example a `target/` directory with no `.gitignore`) changes the digest
+  and makes `changed_during_run` true; that is the intended signal, not an
+  error.
   Symbolic links contribute their target string, not the target's content.
 - `dirty`: whether the working tree differs from `head`.
 
@@ -298,9 +332,15 @@ be commit-ready. A source change is never a reason to stop a run.
 - `definition.ir_digest`: `sha256:` of the canonical JSON IR (`pipeline emit
   --format json`), which spec 07 guarantees is byte-stable. Two notations of
   the same pipeline have the same `ir_digest`.
-- `plan.graph_digest`: `sha256:` of the canonical JSON of the plan (jobs, steps,
-  predecessor sets, resolved timeouts and retries, plan options that affect
-  execution). Two runs with the same `graph_digest` executed the same graph.
+- `plan.graph_digest`: `sha256:` of the canonical JSON of the **full** plan
+  before job selection: jobs, steps, predecessor sets, conditions, resolved
+  timeouts, retries, working directories and declared environments, and the
+  options that change what a job does or whether it runs (event, branch,
+  `ignore_image`, mode). It excludes `select`, `max_parallel` and reuse, so a
+  rerun or a selected run of the same definition on the same source has the
+  same `graph_digest` as the full run it is compared with. Two runs with the
+  same `graph_digest` were planned from the same graph; the jobs each one
+  actually executed are in its `jobs` list.
 - `engine`: `{ "name": "ferrous-ci-cd", "version": <crate version>,
   "plan_semantics": 1 }`. `plan_semantics` increments whenever a rule in this
   document changes what a plan or run means.
@@ -319,6 +359,11 @@ be commit-ready. A source change is never a reason to stop a run.
 | `interrupted` | Terminal. The owning process disappeared before the run finished (see [Recovery](#interruption-and-recovery)) |
 | `error` | Terminal. Ferrous itself could not continue (state write failed, runner could not be initialised); not a verdict on the code |
 
+When more than one terminal run status applies, the first in this list wins:
+`error`, `interrupted`, `cancelled`, `failed`, `succeeded`. A run that was
+cancelled after a job had already failed is therefore `cancelled` (exit 130),
+and its `failures` still lists the failed job.
+
 | Job status | Meaning |
 |---|---|
 | `pending` | Waiting for predecessors |
@@ -327,19 +372,25 @@ be commit-ready. A source change is never a reason to stop a run.
 | `failed` | A step exited non-zero, was killed by a signal, or could not be spawned |
 | `timed_out` | The attempt exceeded the job timeout |
 | `cancelled` | Stopped because the run was cancelled |
-| `skipped` | Never started; `skip_reason` is `condition_false`, `dependency_failed`, `not_selected` or `run_cancelled` |
+| `skipped` | Never started; `skip_reason` is `condition_false`, `dependency_failed`, `dependency_blocked`, `not_selected` or `run_cancelled` |
 | `blocked` | Refused by policy before spawning; `block_reason` names the rule |
 | `interrupted` | Was running when the owner disappeared |
 | `error` | Ferrous failed around the job (for example its log could not be written) |
 
 | Step status | Meaning |
 |---|---|
+| `pending` | Not started yet; a later step of the running attempt |
+| `running` | The process is running |
 | `succeeded` | Exit code 0 |
 | `failed` | Non-zero exit code, or terminated by a signal (`exit_code: null`, `signal` set) |
 | `spawn_failed` | The process could not be started (shell missing, working directory missing); `error` holds the OS error |
 | `timed_out` | Killed because the job timeout expired |
 | `cancelled` | Killed because the run was cancelled |
 | `not_run` | An earlier step in the job did not succeed |
+| `interrupted` | Was running when the owner disappeared |
+
+An attempt's `status` uses the job status values `running`, `succeeded`,
+`failed`, `timed_out`, `cancelled`, `interrupted` and `error`.
 
 Transitions only move forward (`pending → running → terminal`); a terminal state
 is never left. The `Run` aggregate enforces this and emits one event per
@@ -374,10 +425,17 @@ cancellation and policy blocks are never retried.
   started it, the MCP server process, or (Optional) a detached CLI worker. The
   owner holds an exclusive OS file lock on the run for its whole life and
   records `{ pid, host, started_at }`.
-- At most one non-terminal run exists per workspace. Starting another returns
-  the error `workspace_busy` with the active run's ID, so the caller can inspect
-  or cancel it instead. Two runs on one working tree would race on build
+- The owner takes the run's lock **before** the run is first persisted, so no
+  reader ever sees a `queued` run without a held lock and mistakes it for an
+  interrupted one.
+- At most one non-terminal run exists per workspace. The check and the run
+  allocation happen under a short workspace-level lock (`RunLock`), so two
+  concurrent starts cannot both pass. Starting another returns the error
+  `workspace_busy` with the active run's ID, so the caller can inspect or
+  cancel it instead. Two runs on one working tree would race on build
   directories and make both results meaningless.
+- An MCP-owned run lives in the MCP server process; if that process exits, the
+  run becomes `interrupted` on the next read.
 - Any number of clients may read a run concurrently, during and after
   execution. Readers never take the owner's lock.
 
@@ -465,9 +523,11 @@ clients; additive changes keep the version, breaking ones bump it.
 }
 ```
 
-- `failures` is the failure attribution: for each job that did not succeed, the
-  first step that did not succeed, its command, exit code or signal, and a log
-  excerpt. The excerpt is the last 50 lines of that step's stderr (stdout if
+- `failures` is the failure attribution: for each job that ended `failed`,
+  `timed_out`, `cancelled` or `interrupted` with a step that did not succeed,
+  that first step of its last attempt, its command, status, exit code or
+  signal, and a log excerpt. Skipped and blocked jobs have no step and are not
+  listed; they appear in `jobs` and in the verdict reasons. The excerpt is the last 50 lines of that step's stderr (stdout if
   stderr is empty), at most 8 KiB, redacted. Agents read `failures` instead of
   logs.
 - `verdict` follows [Commit readiness](#commit-readiness).
@@ -493,11 +553,19 @@ Clients (TUI, MCP, `run --format jsonl`) read events from a cursor:
   after `seq` N" is the cursor; a client that saw N resumes with N and misses
   nothing. Ordering is total within a run, unlike the best-effort ordering of
   server domain events in [Events](./05-events.md).
-- First-release types: `run.queued`, `run.started`, `run.cancel_requested`,
+- First-release types: `run.queued`, `run.started`, `run.cancel_requested`
+  (at most once per run; repeated cancel requests append nothing),
   `run.finished` (carries the terminal status and verdict), `run.interrupted`,
-  `job.started`, `job.finished` (status, reasons, flaky), `job.skipped`,
-  `job.blocked`, `attempt.started`, `step.started`, `step.finished`,
-  `diagnostic` (warnings attached to the run).
+  `job.started`, `job.finished` (status, `skip_reason`/`block_reason`, flaky),
+  `job.skipped`, `job.blocked`, `attempt.started`, `step.started`,
+  `step.finished`, `diagnostic` (warnings attached to the run). Recovery
+  ([Interruption](#interruption-and-recovery)) appends `step.finished` and
+  `job.finished` with status `interrupted` for whatever was running, then
+  `run.interrupted`; `run.interrupted` is the run's last event.
+- The number of events in a run is bounded by the plan (a fixed number per
+  run, job, attempt and step, plus the plan's warnings). A non-following read
+  returns at most `limit` events (default and maximum 1000) and the `seq` to
+  resume from, so an MCP reply stays bounded.
 - Log output is not carried in events. Events point at logs through the step
   identity, and logs are read separately.
 
@@ -507,16 +575,22 @@ Clients (TUI, MCP, `run --format jsonl`) read events from a cursor:
   ([Secrets](#secrets-and-redaction)) before it is written anywhere.
 - Storage per stream is bounded: by default the first 1 MiB and the last 7 MiB
   are kept; the middle is dropped and recorded as `truncated: true` and
-  `dropped_bytes`. Capturing output must not block the child process or the
-  Tokio runtime, and memory use per stream is bounded by the cap, not by the
-  output size.
+  `dropped_bytes`. The runner drains both pipes continuously so that a chatty
+  child is never stalled by a full pipe waiting on Ferrous, capture never
+  blocks a Tokio runtime thread, and memory use per stream is bounded by the
+  cap, not by the output size.
 - A **log slice** request names `(run, job, attempt, step, stream)` and either a
-  byte range (`offset`, `limit`, at most 1 MiB) or `tail_lines` (at most 1000).
-  The reply carries the data, `next_offset`, and `eof` (the step has finished
-  and every stored byte was returned), so a client can follow a live step.
+  byte range (`offset`, `limit`, at most 1 MiB) or `tail_lines` (at most 1000
+  lines and at most 1 MiB). The reply carries the data, `next_offset`, and
+  `eof` (the step has finished and every stored byte was returned), so a client
+  can follow a live step. Offsets count bytes of the stream as the step wrote
+  it (after redaction), not of the stored file: a request that starts inside a
+  dropped middle returns no data, `dropped: true` and a `next_offset` at the
+  first retained byte after the gap.
 - Retention: the newest 50 runs per workspace are kept by default; older runs
   are pruned when a new run is created. Pruning never removes a non-terminal
-  run.
+  run. Disk use is therefore bounded by runs × steps × attempts × 16 MiB; a
+  size-based limit on `.ferrous/state/` is Optional (#100).
 
 ## Error document
 
@@ -533,10 +607,12 @@ Every failed request, in every client, is reported as:
 }
 ```
 
-First-release codes: `invalid_definition`, `definition_not_found`,
-`untrusted_definition`, `unauthorized_side_effect`, `workspace_busy`,
-`run_not_found`, `ambiguous_run_id`, `unsupported_platform`, `state_io`,
-`internal`. A run that executed and failed is **not** an error: it is a result
+First-release codes: `invalid_argument` (a bad request field or option, such
+as an unknown `--job` name, reported with diagnostic `unknown_job_selected`, or
+a log slice limit above its maximum), `invalid_definition`,
+`definition_not_found`, `untrusted_definition`, `unauthorized_side_effect`,
+`workspace_busy` (also: a rerun of a non-terminal parent), `run_not_found`,
+`ambiguous_run_id`, `unsupported_platform`, `state_io`, `internal`. A run that executed and failed is **not** an error: it is a result
 document with `status: failed`.
 
 ## Client contract
@@ -563,16 +639,17 @@ subcommands but must keep the use-case semantics and the JSON documents.
 - With `--format json`, stdout holds exactly one result (or error) document and
   nothing else; with `jsonl`, one event per line followed by the result
   document. Human-readable progress, logs and diagnostics go to stderr.
-- With `--format human`, the run ID is printed on stderr before the first job
-  starts, so another client can attach while the run is in progress.
+- In every format, the run ID is printed on stderr (`run_id=<uuid>`) before the
+  first job starts, so another client can attach while the run is in
+  progress; with `jsonl` the first event, `run.queued`, also carries it.
 
 ### CLI exit codes
 
 | Code | Meaning |
 |---|---|
-| 0 | The run (or inspect request) succeeded |
-| 1 | The run finished `failed` |
-| 2 | Command-line usage error |
+| 0 | `run` / `rerun`: the run finished `succeeded`. Other commands: the request succeeded, whatever the inspected run's status |
+| 1 | `run` / `rerun`: the run finished `failed` |
+| 2 | Command-line usage error (`invalid_argument`) |
 | 3 | Invalid or missing definition (`invalid_definition`, `definition_not_found`) |
 | 4 | Refused by policy (`untrusted_definition`, `unauthorized_side_effect`) |
 | 5 | Run not found or ambiguous |
@@ -580,35 +657,51 @@ subcommands but must keep the use-case semantics and the JSON documents.
 | 7 | Ferrous error: `state_io`, `internal`, `unsupported_platform`, run status `error` or `interrupted` |
 | 130 | The run finished `cancelled` |
 
-`verdict` exits 0 only when `commit_ready` is true, and 1 otherwise, so a Git
-hook can call it directly.
+`verdict` exits 0 only when `commit_ready` is true and 1 when the verdict was
+computed and is not commit-ready, so a Git hook can call it directly; a request
+that fails (no run, state error) uses the codes above.
+
+`pipeline validate` (PR #84) currently exits 1 on an invalid definition. #102
+moves it to code 3 when it adds `--format json`, and updates
+`tests/pipeline_cli_tests.rs` accordingly.
 
 ## Reruns and reuse
 
-A rerun is a new run with its own ID and `parent_run_id`. By default it selects
-the parent's jobs that did not succeed, plus every job downstream of them.
-Upstream jobs are **reused** — copied into the new result with `reused_from`
-naming the parent run — only if the parent's `source.digest`,
-`definition.ir_digest` and `plan.graph_digest` all equal the new run's. If any
-differs, nothing is reused and the upstream jobs run again. A reused result
-counts toward commit readiness only under that same equality; it is never
-reused across a source change. (#104 owns the implementation.)
+A rerun is a new run with its own ID and `parent_run_id`. The parent must be
+terminal. By default it selects the parent's jobs that did not succeed, plus
+every job downstream of them. Every other job of the parent that `succeeded`
+(upstream jobs and independent siblings alike) is **reused** — copied into the
+new result with `reused_from` naming the parent run — but only if the parent's
+`source.digest`, `definition.ir_digest` and `plan.graph_digest` all equal the
+new run's. A reused job is not `not_selected`, so a default rerun whose
+unselected jobs were all reused is not partial.
+
+If any of the three digests differs (the usual case after editing code),
+nothing is reused and a default rerun runs the full plan, so it can still be
+commit-ready. With an explicit `--job` selection and nothing reusable, the
+rerun is a selected run and is partial. A reused result is never carried across
+a source change. (#104 owns the implementation.)
 
 ## Commit readiness
 
 `verdict.commit_ready` is true only when all of these hold; otherwise
-`verdict.reasons` lists every one that fails:
+`verdict.reasons` lists every one that fails, using the stable reason codes in
+brackets (`<job>` is a job name). Clients branch on the part before `:`.
 
-- the run status is `succeeded`;
-- the run is not `partial` (no `not_selected` job), and every reused job meets
-  the reuse rule;
-- no job is `skipped` with `dependency_failed` or `run_cancelled`;
-- no job required in `validate` mode is `blocked` (jobs blocked only because
-  they are side-effect jobs in `validate` mode do not count);
-- `source.changed_during_run` is false;
+- the run status is `succeeded` [`run_status:<status>`];
+- no job failed [`job_failed:<job>` for each job that ended `failed`,
+  `timed_out` or `error`];
+- the run is not `partial` [`partial`], and every reused job meets the reuse
+  rule [`reuse_mismatch:<job>`];
+- no job is `skipped` with `dependency_failed` or `run_cancelled`
+  [`job_skipped:<job>`];
+- no job is `blocked` for a reason other than `side_effects_disabled` in
+  `validate` mode [`job_blocked:<job>`]; jobs blocked for that reason, and jobs
+  skipped with `dependency_blocked` behind them, do not count;
+- `source.changed_during_run` is false [`source_changed_during_run`];
 - when the verdict is requested after the run, the workspace's current source
-  digest and definition `ir_digest` still equal the run's (`stale_source` /
-  `stale_definition` otherwise).
+  digest and definition `ir_digest` still equal the run's [`stale_source`,
+  `stale_definition`].
 
 Every job in the plan whose conditions evaluate true is required. The IR has no
 optional-job marker yet; see [Follow-ups](#follow-ups-for-the-ir). (#103 owns
@@ -662,7 +755,9 @@ identically for every client (#101 owns the details and storage).
   repository cannot trust itself. Changing the definition changes the digest
   and requires new trust. A CLI or TUI invocation is itself the user's decision
   to run the definition and needs no record. Without a record, MCP `start_run`
-  fails with `untrusted_definition`.
+  fails with `untrusted_definition`. A trust record covers the definition's
+  command strings, not the workspace sources those commands compile or test
+  (see [D13](#decisions)); it is not a sandbox either.
 - **Side effects.** In `validate` mode, jobs that deploy, publish or notify are
   `blocked` with `block_reason: side_effects_disabled`. Notifications are never
   sent by a local run in any mode. `deploy` mode requires an authorization record
@@ -679,12 +774,24 @@ identically for every client (#101 owns the details and storage).
 - Secrets reach a step only through the `SecretSource` port, by name, as granted
   by policy. Their values never appear in result, event or error documents, in
   persisted logs, or in MCP replies.
+- A secret value shorter than 4 bytes is never granted: the run is refused
+  before anything is spawned with diagnostic `secret_too_short`, because it
+  could not be redacted without destroying ordinary output.
 - Before output is persisted or returned, every occurrence of a granted secret
-  value of at least 4 bytes is replaced with `***`. Redaction happens in the
-  application layer, before any storage adapter sees the bytes.
+  value is replaced with `***`. Redaction happens in the
+  application layer, before any storage adapter sees the bytes: the
+  `CommandRunner` port hands output chunks to the application, which redacts
+  them and only then passes them to `RunRepository`.
 - The inherited host environment (level 1) is the user's own; Ferrous does not
   treat it as secret and does not redact it. The parity record stores the
-  *names* of inherited variables only.
+  *names* of inherited variables and one aggregate digest only, never values.
+  A command that prints an inherited value (for example `env`) puts it in the
+  step log, and the log is readable by every client of the workspace, including
+  MCP `get_job_log`. Users who expose runs to an MCP client should not keep
+  credentials in the environment the MCP server inherits.
+- Redaction runs on the byte stream: a secret split across two output chunks
+  must still be replaced, so the redactor keeps at most (longest secret − 1)
+  bytes of carry-over per stream.
 
 ## Parity contract
 
@@ -696,7 +803,7 @@ same engine:
 | The same IR (`ir_digest`) produced the same plan (`graph_digest`) | OS, architecture, kernel/OS version | Network reachability and remote services |
 | The same jobs, steps and command strings, in an order allowed by the same predecessor sets | The names of inherited environment variables, and a digest of the full environment | Files outside the workspace (toolchain installs, `~/.cargo`, caches) |
 | The same environment precedence and condition evaluation | The shell path and engine version | Timing, load and concurrency races |
-| The same status derivation, retry and verdict rules | Fields ignored or opted out of (`image_ignored`, `ignored_field`), per job | Secret values |
+| The same status derivation, retry and verdict rules | Fields ignored or opted out of (`image_ignored`, `ignored_field`), per job | Secret values, and values of inherited variables |
 | A rejected definition is rejected everywhere | Optional toolchain probes (for example `rustc --version`), when enabled | Container image contents |
 
 `result.parity` is:
@@ -711,6 +818,14 @@ same engine:
   "probes": []
 }
 ```
+
+`environment.digest` is one `sha256:` over the sorted `(name, value)` pairs of
+precedence levels 1–4 ([Environment](#environment)) as a whole. It never
+covers granted secrets (level 5) or the per-run reserved variables (level 6),
+which would make every run differ, and it is never computed per variable: a
+per-variable hash of a short token can be reversed by guessing. Only the
+digest and the names leave the process; no value of an inherited variable is
+stored in the parity record.
 
 A definition outside the supported subset is rejected, so the guarantees hold
 for every plan that exists. Comparing two runs (`compare_runs`, Optional) means
@@ -790,9 +905,13 @@ Each decision records the question from the PR #84 review or #97 and the reason.
   run should report every failure, and per-step processes give exact failure
   attribution.
 - **D13 — Trust.** MCP runs need a human-created trust record bound to the
-  definition digest; CLI/TUI runs do not. *Reason:* an MCP client that can edit
-  files must not gain command execution it was not given; a CLI caller already
-  has a shell.
+  definition digest; CLI/TUI runs do not. *Reason:* an MCP client must not be
+  able to choose which commands run by editing the definition; a CLI caller
+  already has a shell. The record fixes the command strings only: it does not
+  cover the source those commands build and test, so an MCP client that can
+  edit the workspace can still run its own code through a trusted
+  `cargo test`. Trust limits what an agent can start by itself, not what the
+  started code does.
 
 ## Follow-ups for the IR
 
