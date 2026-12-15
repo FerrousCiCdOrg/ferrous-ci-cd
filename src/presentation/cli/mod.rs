@@ -87,9 +87,9 @@ mod tests {
         let config = sqlite_config(&dir.path().join("ferrous.db"), false);
 
         let first = migrate(&config, None).await.unwrap();
-        assert!(!first.applied.is_empty());
+        assert_ne!(first.applied, Vec::<i64>::new());
         let second = migrate(&config, None).await.unwrap();
-        assert!(second.applied.is_empty());
+        assert_eq!(second.applied, Vec::<i64>::new());
         assert_eq!(second.current_version, first.current_version);
     }
 

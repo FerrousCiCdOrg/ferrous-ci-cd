@@ -1,0 +1,40 @@
+{
+  "version": "1.0",
+  "environment": {
+    "CARGO_TERM_COLOR": "always"
+  },
+  "triggers": [
+    {
+      "type": "Push",
+      "branches": ["main"]
+    }
+  ],
+  "stages": [
+    {
+      "name": "build",
+      "jobs": [
+        {
+          "name": "compile",
+          "image": "rust:1.75",
+          "commands": ["cargo build --all-targets"]
+        }
+      ]
+    },
+    {
+      "name": "verify",
+      "parallel": true,
+      "jobs": [
+        {
+          "name": "unit-test",
+          "commands": ["cargo test"],
+          "needs": ["compile"]
+        },
+        {
+          "name": "clippy",
+          "commands": ["cargo clippy -- -D warnings"],
+          "needs": ["compile"]
+        }
+      ]
+    }
+  ]
+}

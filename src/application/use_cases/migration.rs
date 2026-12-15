@@ -119,7 +119,7 @@ mod tests {
         assert_eq!(first.current_version, Some(latest_version()));
 
         let second = migrate_database(&config, None).await.unwrap();
-        assert!(second.applied.is_empty());
+        assert_eq!(second.applied, Vec::<i64>::new());
         assert_eq!(second.current_version, Some(latest_version()));
     }
 
@@ -134,7 +134,7 @@ mod tests {
         assert!(report.applied.contains(&latest));
 
         let again = migrate_database(&config, Some(latest)).await.unwrap();
-        assert!(again.applied.is_empty());
+        assert_eq!(again.applied, Vec::<i64>::new());
     }
 
     #[tokio::test]
