@@ -43,6 +43,35 @@ fn segment_bytes(limits: OutputLimits) -> u64 {
     }
 }
 
+/// Options for a file that is only ever written at its end and whose failed
+/// writes are truncated back with `set_len`.
+///
+/// On Unix this is `O_APPEND`. On Windows, std opens an append-mode file
+/// with `FILE_APPEND_DATA` but without `FILE_WRITE_DATA`, and setting the
+/// end of file needs `FILE_WRITE_DATA`, so `set_len` fails with "Access is
+/// denied". There the file is opened for writing instead, and
+/// [`seek_to_end`] positions every write.
+pub(super) fn append_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    if cfg!(unix) {
+        options.append(true);
+    } else {
+        options.write(true);
+    }
+    options
+}
+
+/// Move to the end of a file opened with [`append_options`] before a write.
+/// A no-op on Unix, where `O_APPEND` writes at the end anyway; on Windows
+/// it also covers a handle whose position lies past an end that `set_len`
+/// moved back.
+pub(super) fn seek_to_end(file: &mut File) -> std::io::Result<()> {
+    if !cfg!(unix) {
+        file.seek(SeekFrom::End(0))?;
+    }
+    Ok(())
+}
+
 fn segment_path(dir: &Path, stream: &str, start: u64) -> PathBuf {
     dir.join(format!("{stream}.{start:020}"))
 }
@@ -111,10 +140,10 @@ impl SegmentWriter {
         while !data.is_empty() {
             let (start, end) = self.segment_of(self.total);
             let path = segment_path(&self.dir, self.stream, start);
-            let mut file = OpenOptions::new()
+            let mut file = append_options()
                 .create(true)
-                .append(true)
                 .open(&path)
+                .and_then(|mut file| seek_to_end(&mut file).map(|()| file))
                 .map_err(|e| {
                     RunStoreError::io(format!("open log segment {}", path.display()), e)
                 })?;
