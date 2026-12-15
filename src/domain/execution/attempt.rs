@@ -4,7 +4,7 @@ use super::cancel::CancellationToken;
 use super::output::OutputSink;
 use super::ports::CommandRunner;
 use super::preflight::{check_attempt, AttemptRequest, ExecutionOptions, PreflightRejection};
-use super::step::{StepOutcome, StepRequest, StepStatus};
+use super::step::{StepOutcome, StepRequest, StepRequestParts, StepStatus};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -111,7 +111,7 @@ pub async fn run_attempt(
             ));
             continue;
         }
-        let step = StepRequest {
+        let step = StepRequest::new(StepRequestParts {
             job: request.job.clone(),
             attempt: request.attempt,
             index,
@@ -120,7 +120,7 @@ pub async fn run_attempt(
             environment: step_environment(&request.environment, index),
             timeout: remaining,
             output_limits: request.output_limits,
-        };
+        });
         let outcome = runner.run_step(&step, cancel, output).await;
         status = attempt_status_after(&outcome);
         steps.push(outcome);
@@ -150,6 +150,11 @@ fn step_environment(environment: &[(String, String)], index: usize) -> Vec<(Stri
 /// Name of the reserved variable holding the 0-based step index.
 pub const STEP_ENV: &str = "FERROUS_STEP";
 
+/// The attempt status after `step`. An output error wins over every step
+/// status, including `timed_out` and `cancelled`: the attempt's output is
+/// incomplete, so Ferrous failed around the job (`error`), and an `error`
+/// attempt is never retried (spec 08, "Retry and flaky jobs"). The step keeps
+/// its own status for attribution.
 fn attempt_status_after(step: &StepOutcome) -> AttemptStatus {
     if step.output_error.is_some() {
         return AttemptStatus::Error;
@@ -209,8 +214,11 @@ mod tests {
             cancel: &CancellationToken,
             _output: &dyn OutputSink,
         ) -> StepOutcome {
-            self.calls.lock().unwrap().push(request.command.clone());
-            let (status, code) = match request.command.as_str() {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(request.command().to_string());
+            let (status, code) = match request.command() {
                 "ok" => (StepStatus::Succeeded, Some(0)),
                 "fail" => (StepStatus::Failed, Some(2)),
                 "spawn" => (StepStatus::SpawnFailed, None),
@@ -221,7 +229,7 @@ mod tests {
                 }
                 other => panic!("unexpected command {other}"),
             };
-            let mut outcome = StepOutcome::not_started(request.index, &request.command, status);
+            let mut outcome = StepOutcome::not_started(request.index(), request.command(), status);
             outcome.exit_code = code;
             outcome
         }
@@ -385,11 +393,13 @@ mod tests {
                 _cancel: &CancellationToken,
                 _output: &dyn OutputSink,
             ) -> StepOutcome {
-                let mut outcome = StepOutcome::not_started(
-                    request.index,
-                    &request.command,
-                    StepStatus::Succeeded,
-                );
+                let status = match request.command() {
+                    "timeout" => StepStatus::TimedOut,
+                    "cancel" => StepStatus::Cancelled,
+                    _ => StepStatus::Succeeded,
+                };
+                let mut outcome =
+                    StepOutcome::not_started(request.index(), request.command(), status);
                 outcome.output_error = Some("disk full".into());
                 outcome
             }
@@ -405,5 +415,26 @@ mod tests {
         .unwrap();
         assert_eq!(outcome.status, AttemptStatus::Error);
         assert_eq!(outcome.steps[1].status, StepStatus::NotRun);
+
+        // Output loss wins over a timeout or cancellation of the same step
+        // (spec 08, "Retry and flaky jobs"): the attempt is `error`, which
+        // is never retried, while the step keeps its own status.
+        for (command, step_status) in [
+            ("timeout", StepStatus::TimedOut),
+            ("cancel", StepStatus::Cancelled),
+        ] {
+            let outcome = run_attempt(
+                &BrokenSinkRunner,
+                &request(&[command, "b"]),
+                ExecutionOptions::default(),
+                &CancellationToken::new(),
+                &DiscardOutput,
+            )
+            .await
+            .unwrap();
+            assert_eq!(outcome.status, AttemptStatus::Error, "{command}");
+            assert_eq!(outcome.steps[0].status, step_status);
+            assert_eq!(outcome.steps[1].status, StepStatus::NotRun);
+        }
     }
 }

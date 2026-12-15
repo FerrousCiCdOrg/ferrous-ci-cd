@@ -86,7 +86,7 @@ state directory, or any client format.
 | Layer | Owns | Owner leaf |
 |---|---|---|
 | Domain (`src/domain/execution/`, proposed) | `ExecutionPlan` and its builder; plan diagnostics; condition and status rules; `RunId`; the `Run` aggregate with `JobRun` / `StepRun` state machines; run events; environment precedence resolution; commit-readiness rule; source, definition and graph identity value objects; policy decision types | #99 (plan, scheduling rules), #100 (run aggregate, events), #101 (policy types), #103 (verdict rule) |
-| Domain ports (traits in `src/domain/execution/ports.rs`, proposed) | `CommandRunner`, `RunRepository` (state, events, logs), `RunLock`, `WorkspaceInspector` (source identity), `SecretSource`, `TrustStore`, `Clock` | Each port is introduced by the leaf that first needs it |
+| Domain ports (traits in `src/domain/execution/ports.rs`, proposed) | `CommandRunner`, `ExecutionObserver` (run transitions from the coordinator; #100 implements it), `RunRepository` (state, events, logs), `RunLock`, `WorkspaceInspector` (source identity), `SecretSource`, `TrustStore`, `Clock` | Each port is introduced by the leaf that first needs it |
 | Application (`src/application/use_cases/local_run.rs`, `src/application/dto/run.rs`, proposed) | Use cases: validate, plan, start, get, list, events-since, log slice, cancel, rerun, verdict; the coordinator that drives the scheduler over the ports; the versioned JSON DTOs below | #99 (coordinator), #100, #102, #103, #104 |
 | Infrastructure | `HostProcessRunner` (Tokio, process groups), `FileRunStore` under `.ferrous/state/`, workspace inspector (Git-aware, filesystem fallback), trust and authorization store in the user config directory, environment secret source | #98, #100, #101 |
 | Presentation | `ferrous-ci-cd run` and the inspect commands, the TUI, the stdio MCP server; all are adapters that render the same DTOs | #102, #105, #106 |
@@ -191,6 +191,13 @@ is skipped with `dependency_failed`. Then:
 - `failure`: run on a failure outcome; otherwise skip with `condition_false`.
 - `always`: run on either outcome.
 
+When a stage and its job both set `status`, both must accept the upstream
+outcome: a `success` condition that rejects a failure outcome skips the job
+with `dependency_failed`, and a `failure` condition that rejects a success
+outcome skips it with `condition_false` (so `success` on the stage and
+`failure` on the job never runs). A predecessor that was skipped, for any
+reason, is not a failure.
+
 A job whose `branch` or `event` condition is false is skipped with
 `condition_false`, whatever its upstream outcome. A job with a `blocked`
 predecessor (direct or transitive) does not start: it is skipped with
@@ -208,7 +215,18 @@ successful one.
   sequentially. *(Gate, #99.)*
 - A failure does not stop independent work: the run continues until every job
   is terminal, so one run reports every failure it can find. `--fail-fast` is
-  Optional.
+  Optional; the first release does not offer it (D12).
+- Before the first job starts, the coordinator checks the platform and
+  resolves the workspace root and every selected job's working directory
+  through symbolic links; any rejection refuses the whole run and nothing is
+  spawned. The attempt service repeats the checks before each attempt; a
+  rejection then (the workspace changed during the run) ends that job with
+  status `error` without spawning it.
+- The coordinator persists nothing. It reports every transition (run started,
+  job started, attempt started and finished, job finished, including skipped
+  jobs, run finished) to the `ExecutionObserver` port. An observer error is a
+  state error: no further job starts, running jobs are cancelled, and the run
+  ends `error`.
 - A job's first step that ends in anything other than `succeeded` ends the job;
   remaining steps are `not_run`.
 
@@ -401,7 +419,13 @@ actual runner or scheduler outcome.
 
 With `retry: n`, a job that ends `failed` or `timed_out` is run again from its
 first step, up to `n` more times. Each attempt is recorded with its own steps
-and logs. The job's status is the status of its last attempt. A job that failed
+and logs. The job's status is the status of its last attempt. When a step both
+timed out (or was cancelled) and had an `output_error`, the output error wins:
+the attempt is `error`, not `timed_out`, and is therefore not retried; the step
+keeps its own `timed_out` (or `cancelled`) status for attribution. An attempt
+whose output is incomplete is not a verdict on the code, and retrying it while a
+process that left the step's group may still hold its pipes would not be
+reliable. A job that failed
 and then succeeded is `succeeded` with `flaky: true`, and the run result lists it
 under `flaky_jobs`, so an agent is told the pass was not clean. Spawn failures,
 cancellation and policy blocks are never retried.
@@ -745,14 +769,15 @@ interpolation, although the shell may.
   in one step does not affect the next. A missing shell is `spawn_failed`.
 - The working directory is the workspace root joined with
   `job.working_directory`. The plan rejects absolute paths and paths that leave
-  the root lexically (`..`); before spawning, the runner resolves the path and
+  the root lexically (`..`), using the same rule the runner applies; before spawning, the runner resolves the path and
   rejects it if it resolves outside the root through a symbolic link. A
   directory that does not exist is not a preflight rejection: the job's first
   step ends `spawn_failed` with the OS error (see step statuses). This is a
   configuration check, not confinement.
 - First-release platforms: Linux and macOS (Gate). On other platforms `run`
   fails with `unsupported_platform` before anything is spawned. The IR has no
-  `shell` field; selecting a shell is a follow-up.
+  `shell` field, so the plan has no shell to check and every step uses the
+  runner's shell; selecting a shell is a follow-up.
 
 ## Execution policy
 
@@ -914,7 +939,8 @@ Each decision records the question from the PR #84 review or #97 and the reason.
   Deferred. *Reason:* process-group cancellation and `sh` semantics are the
   same on both; Windows needs Job Objects and a shell decision that the IR
   cannot express yet.
-- **D12 — No fail-fast by default; steps are separate processes.** *Reason:* one
+- **D12 — No fail-fast by default; steps are separate processes.** The first
+  release has no fail-fast mode at all. *Reason:* one
   run should report every failure, and per-step processes give exact failure
   attribution.
 - **D13 — Trust.** MCP runs need a human-created trust record bound to the
@@ -947,6 +973,6 @@ this contract does not edit them.
 ## Version Information
 
 - **Document Version**: 1.0.0
-- **Last Updated**: 2026-12-15
+- **Last Updated**: 2026-12-15 (#99: scheduler clarifications)
 - **Target System Version**: 0.1.0
 - **Plan semantics**: 1

@@ -142,8 +142,8 @@ impl CommandRunner for HostProcessRunner {
         {
             let _ = (cancel, output);
             let mut outcome = StepOutcome::not_started(
-                request.index,
-                &request.command,
+                request.index(),
+                request.command(),
                 crate::domain::execution::StepStatus::SpawnFailed,
             );
             outcome.error = Some(format!(
@@ -251,9 +251,9 @@ mod unix {
         let mut command = Command::new(&runner.shell);
         command
             .arg("-c")
-            .arg(&request.command)
-            .current_dir(&request.working_directory)
-            .envs(request.environment.iter().map(|(k, v)| (k, v)))
+            .arg(request.command())
+            .current_dir(request.working_directory())
+            .envs(request.environment().iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -264,8 +264,8 @@ mod unix {
             Ok(child) => child,
             Err(e) => {
                 let mut outcome = StepOutcome::not_started(
-                    request.index,
-                    &request.command,
+                    request.index(),
+                    request.command(),
                     StepStatus::SpawnFailed,
                 );
                 outcome.started_at = started_at;
@@ -273,15 +273,18 @@ mod unix {
                 outcome.error = Some(format!(
                     "cannot spawn '{} -c' in '{}': {e}",
                     runner.shell,
-                    request.working_directory.display()
+                    request.working_directory().display()
                 ));
                 return outcome;
             }
         };
         let Some(pid) = child.id().and_then(|id| libc::pid_t::try_from(id).ok()) else {
             // `id()` is only `None` after the child was polled to completion.
-            let mut outcome =
-                StepOutcome::not_started(request.index, &request.command, StepStatus::SpawnFailed);
+            let mut outcome = StepOutcome::not_started(
+                request.index(),
+                request.command(),
+                StepStatus::SpawnFailed,
+            );
             outcome.error = Some("spawned process has no pid".into());
             return outcome;
         };
@@ -358,7 +361,7 @@ mod unix {
             Ending::Cancelled(wait) => (Some(StepStatus::Cancelled), wait),
         };
         let mut outcome =
-            StepOutcome::not_started(request.index, &request.command, StepStatus::Failed);
+            StepOutcome::not_started(request.index(), request.command(), StepStatus::Failed);
         match wait {
             Ok(exit) => {
                 outcome.exit_code = exit.code();
@@ -379,11 +382,11 @@ mod unix {
             .or_else(|| stderr_state.take_error());
         outcome.stdout = LogSummary::from_total(
             stdout_state.bytes.load(Ordering::Relaxed),
-            request.output_limits,
+            request.output_limits(),
         );
         outcome.stderr = LogSummary::from_total(
             stderr_state.bytes.load(Ordering::Relaxed),
-            request.output_limits,
+            request.output_limits(),
         );
         outcome
     }
@@ -406,7 +409,7 @@ mod unix {
             biased;
             () = cancel.cancelled() => Trigger::Cancel,
             wait = child.wait() => Trigger::Exit(wait),
-            () = tokio::time::sleep(request.timeout) => Trigger::Timeout,
+            () = tokio::time::sleep(request.timeout()) => Trigger::Timeout,
         };
         match trigger {
             Trigger::Exit(wait) => Ending::Exited(wait),
@@ -458,9 +461,9 @@ mod unix {
                     state.progress.fetch_add(1, Ordering::Relaxed);
                     if !state.has_error() {
                         let chunk = OutputChunk {
-                            job: &request.job,
-                            attempt: request.attempt,
-                            step: request.index,
+                            job: request.job(),
+                            attempt: request.attempt(),
+                            step: request.index(),
                             stream,
                             data: &buffer[..n],
                         };

@@ -51,3 +51,19 @@ pub trait CommandRunner: Send + Sync {
         output: &dyn OutputSink,
     ) -> StepOutcome;
 }
+
+/// Receives every run transition from the coordinator (#99), in order.
+///
+/// The run state leaf (#100) implements it to persist the run and its event
+/// log. Events of concurrently running jobs may be delivered concurrently;
+/// implementations use interior mutability and should return quickly. An
+/// error ends the run with status `error` (spec 08, "Persistence": disk
+/// errors are never swallowed).
+#[async_trait]
+pub trait ExecutionObserver: Send + Sync {
+    /// Record one event.
+    async fn on_event(
+        &self,
+        event: &super::observer::ExecutionEvent,
+    ) -> Result<(), super::observer::ObserverError>;
+}
