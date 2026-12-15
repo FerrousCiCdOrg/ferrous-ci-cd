@@ -2,10 +2,10 @@
 name = "ferrous-ci-cd"
 version = "0.1.0"
 edition = "2021"
-authors = ["Your Name <your.email@example.com>"]
+authors = ["FerrousCiCdOrg contributors"]
 description = "A modern CI/CD system built with Rust, inspired by Jenkins"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/yourusername/ferrous-ci-cd"
+repository = "https://github.com/FerrousCiCdOrg/ferrous-ci-cd"
 readme = "README.md"
 keywords = ["ci", "cd", "continuous-integration", "continuous-delivery", "devops"]
 categories = ["development-tools", "command-line-utilities"]
