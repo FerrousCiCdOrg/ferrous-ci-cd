@@ -313,6 +313,6 @@ mod tests {
 
         let events = pipeline.take_events();
         assert_eq!(events.len(), 1);
-        assert!(pipeline.events.is_empty());
+        assert_eq!(pipeline.events, vec![]);
     }
 }
