@@ -55,6 +55,12 @@ jobs:
   coverage:
     name: Code Coverage
     runs-on: ubuntu-latest
+    # Owner step: add the CODECOV_TOKEN repository secret
+    # (Settings > Secrets and variables > Actions) to enable Codecov uploads.
+    # Without it (including fork PRs, which get no secrets) the upload step is
+    # skipped and the report is only kept as the coverage-report artifact.
+    # The token is passed only to the steps that need it, never job-wide, so
+    # build scripts and tests run by tarpaulin cannot read it.
     steps:
       - name: Checkout code
         uses: actions/checkout@v5
@@ -68,7 +74,26 @@ jobs:
       - name: Generate coverage
         run: cargo tarpaulin --out Xml --all-features
 
+      - name: Upload coverage report artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: coverage-report
+          path: cobertura.xml
+          if-no-files-found: error
+
+      - name: Check for Codecov token
+        id: codecov
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+        run: |
+          if [ -n "$CODECOV_TOKEN" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Upload coverage to Codecov
+        if: steps.codecov.outputs.available == 'true'
         uses: codecov/codecov-action@v5
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
@@ -104,7 +129,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Install cargo-audit
-        run: cargo install cargo-audit
+        run: cargo install cargo-audit --locked
 
       - name: Run security audit
         run: cargo audit

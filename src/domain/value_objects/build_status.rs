@@ -4,9 +4,10 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// Build Status value object
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BuildStatus {
     /// Build is waiting to start
+    #[default]
     Pending,
     /// Build is currently running
     Running,
@@ -74,12 +75,6 @@ impl fmt::Display for BuildStatus {
             BuildStatus::Failed => write!(f, "Failed"),
             BuildStatus::Cancelled => write!(f, "Cancelled"),
         }
-    }
-}
-
-impl Default for BuildStatus {
-    fn default() -> Self {
-        BuildStatus::Pending
     }
 }
 

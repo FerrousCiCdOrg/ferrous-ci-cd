@@ -34,7 +34,7 @@ impl AgentService {
         ip_address: String,
     ) -> crate::Result<Agent> {
         // Check if agent name already exists
-        if let Some(_) = self.repository.find_by_name(&name).await? {
+        if self.repository.find_by_name(&name).await?.is_some() {
             return Err(crate::Error::conflict("Agent name already exists"));
         }
 

@@ -28,11 +28,6 @@ impl BuildId {
     pub fn as_uuid(&self) -> &Uuid {
         &self.0
     }
-
-    /// Convert to string
-    pub fn to_string(&self) -> String {
-        self.0.to_string()
-    }
 }
 
 impl Default for BuildId {
@@ -83,7 +78,7 @@ mod tests {
     #[test]
     fn test_build_id_display() {
         let id = BuildId::new();
-        let displayed = format!("{}", id);
+        let displayed = format!("{id}");
 
         assert!(!displayed.is_empty());
         assert_eq!(displayed.len(), 36); // UUID string length

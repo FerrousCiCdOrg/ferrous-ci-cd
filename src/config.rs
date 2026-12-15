@@ -509,9 +509,11 @@ impl Config {
 
         settings.try_deserialize().map_err(|e| anyhow::anyhow!(e))
     }
+}
 
+impl Default for Config {
     /// Create default configuration
-    pub fn default() -> Self {
+    fn default() -> Self {
         Self {
             server: ServerConfig {
                 host: default_host(),
@@ -563,7 +565,9 @@ impl Config {
             monitoring: MonitoringConfig::default(),
         }
     }
+}
 
+impl Config {
     /// Validate configuration
     pub fn validate(&self) -> Result<()> {
         // Validate server config
@@ -613,7 +617,7 @@ mod tests {
         config.server.port = 8080;
 
         // Empty database URL should fail
-        config.database.url = "".to_string();
+        config.database.url = String::new();
         assert!(config.validate().is_err());
     }
 

@@ -25,6 +25,9 @@ pub struct Application {
 
 impl Application {
     /// Create a new application instance
+    // Kept `async`: wiring the database pool and repositories (see the TODOs
+    // below) needs async I/O, and callers already await this constructor.
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn new(config: Config) -> crate::Result<Self> {
         // Validate configuration
         config.validate()?;
