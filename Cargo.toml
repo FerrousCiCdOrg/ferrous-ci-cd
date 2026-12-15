@@ -69,6 +69,10 @@ opentelemetry = "0.31"
 # System
 num_cpus = "1.16"
 
+# Process groups and signals for the host runner (spec 08); Unix only.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 criterion = "0.7"
 proptest = "1.9"
