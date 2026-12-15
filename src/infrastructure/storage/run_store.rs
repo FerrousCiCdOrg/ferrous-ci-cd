@@ -26,7 +26,7 @@
 //!
 //! Every operation runs on Tokio's blocking pool, never on a runtime thread.
 
-use super::run_logs::{read_slice, SegmentWriter};
+use super::run_logs::{append_options, read_slice, seek_to_end, SegmentWriter};
 use crate::domain::execution::store::{
     EventPage, LogKey, LogSlice, LogSliceRequest, RunReference, RunStoreError, StoredRun,
     DEFAULT_RETENTION, MAX_EVENT_PAGE,
@@ -211,9 +211,15 @@ impl StoreInner {
         if let Some(parent) = self.state_dir.parent() {
             fs::create_dir_all(parent).map_err(io("create", parent))?;
         }
-        let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder
+        };
+        #[cfg(not(unix))]
+        let builder = fs::DirBuilder::new();
         match builder.create(&self.state_dir) {
             Ok(()) => {}
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
@@ -412,9 +418,8 @@ impl StoreInner {
         owner.write_all(&record).map_err(io("write", &owner_path))?;
 
         let events_path = dir.join(EVENTS);
-        let events_file = OpenOptions::new()
+        let events_file = append_options()
             .create_new(true)
-            .append(true)
             .open(&events_path)
             .map_err(io("create", &events_path))?;
         let writer = FileRunWriter::new(
@@ -444,10 +449,9 @@ impl StoreInner {
             return Ok(None);
         }
         let events_path = dir.join(EVENTS);
-        let mut events_file = OpenOptions::new()
+        let mut events_file = append_options()
             .create(true)
             .read(true)
-            .append(true)
             .open(&events_path)
             .map_err(io("open", &events_path))?;
         let (len, last_seq) = repair_events(&mut events_file, &events_path)?;
@@ -783,7 +787,8 @@ impl WriterInner {
                 .map_err(|e| RunStoreError::io("serialize event", e))?;
             buffer.push(b'\n');
         }
-        if let Err(error) = log.file.write_all(&buffer) {
+        let written = seek_to_end(&mut log.file).and_then(|()| log.file.write_all(&buffer));
+        if let Err(error) = written {
             // Remove whatever part of the batch reached the file, so that a
             // retry continues a clean log.
             let undo = log.len;
