@@ -110,9 +110,11 @@ fn a_definition_that_fails_to_load_is_named_on_stderr() {
         .output()
         .expect("the ferrous-ci-cd binary should start");
 
-    assert!(
-        !output.status.success(),
-        "validating a missing file should fail"
+    // Spec 08, "CLI exit codes": 3 for an invalid or missing definition.
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "validating a missing file should fail with exit code 3"
     );
     assert!(
         output.stdout.is_empty(),
