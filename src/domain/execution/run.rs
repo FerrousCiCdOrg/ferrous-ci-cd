@@ -1161,7 +1161,14 @@ impl Run {
     /// terminal status that could not be persisted (a failed final write):
     /// `error` takes precedence over every other terminal status.
     pub fn fail(&mut self, reason: impl Into<String>, at: DateTime<Utc>) -> Vec<PendingEvent> {
-        if matches!(self.status, RunState::Error | RunState::Interrupted) {
+        if self.status == RunState::Error {
+            // The coordinator already ended the run `error` (an observer
+            // failure); record why, which it could not know. The snapshot
+            // carries it; no event is appended.
+            self.error.get_or_insert_with(|| reason.into());
+            return Vec::new();
+        }
+        if self.status == RunState::Interrupted {
             return Vec::new();
         }
         let mut events = self.close_open_work(JobStatus::Error, StepRunStatus::Interrupted, at);
@@ -1308,7 +1315,25 @@ impl Run {
             .filter(|j| j.flaky)
             .map(|j| j.name.clone())
             .collect();
-        self.failures = self.jobs.iter().filter_map(failure_of).collect();
+        // Recomputed (a failed final write ends a finished run `error`);
+        // excerpts already attached to the same step are kept.
+        let previous = std::mem::take(&mut self.failures);
+        self.failures = self
+            .jobs
+            .iter()
+            .filter_map(failure_of)
+            .map(|mut failure| {
+                failure.excerpt = previous
+                    .iter()
+                    .find(|p| {
+                        p.job == failure.job
+                            && p.attempt == failure.attempt
+                            && p.step == failure.step
+                    })
+                    .and_then(|p| p.excerpt.clone());
+                failure
+            })
+            .collect();
     }
 
     fn finished_event(&self) -> PendingEvent {
@@ -1512,6 +1537,19 @@ mod tests {
         assert!(verdict.reasons.contains(&"job_failed:build".to_string()));
         assert!(run.start_job(lint.key(), now()).is_err());
         assert!(run.request_cancel().is_empty(), "terminal run");
+
+        // A failed final write ends the run `error`; the attribution and its
+        // excerpt survive.
+        let excerpt = LogExcerpt {
+            stream: OutputStream::Stderr,
+            from_line: 3,
+            lines: vec!["boom".into()],
+        };
+        run.set_failure_excerpt(0, excerpt.clone());
+        run.fail("final state write failed", now());
+        assert_eq!(run.status(), RunState::Error);
+        assert_eq!(run.failures().len(), 1);
+        assert_eq!(run.failures()[0].excerpt, Some(excerpt));
     }
 
     #[test]
@@ -1613,6 +1651,29 @@ mod tests {
         assert_eq!(run.status(), RunState::Error);
         assert_eq!(run.error(), Some("final state write failed"));
         assert!(!run.verdict().unwrap().commit_ready);
+    }
+
+    #[test]
+    fn a_run_the_coordinator_ended_error_records_the_reason() {
+        let plan = plan();
+        let mut run = queued(&plan);
+        run.start(now()).unwrap();
+        let jobs: Vec<_> = plan
+            .jobs()
+            .iter()
+            .map(|j| JobOutcome::skipped(j, SkipReason::ConditionFalse))
+            .collect();
+        for job in &jobs {
+            run.finish_job(job, now()).unwrap();
+        }
+        let verdict = required_jobs_verdict(&plan, &jobs, RunStatus::Error);
+        run.finish(RunStatus::Error, &verdict, Some("sha256:aa".into()), now())
+            .unwrap();
+        assert_eq!(run.error(), None, "the coordinator cannot know why");
+        assert_eq!(run.fail("state write failed", now()), Vec::new());
+        assert_eq!(run.error(), Some("state write failed"));
+        assert_eq!(run.fail("later", now()), Vec::new());
+        assert_eq!(run.error(), Some("state write failed"), "the first wins");
     }
 
     #[test]

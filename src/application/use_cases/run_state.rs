@@ -14,7 +14,9 @@
 //! groups; it lists them under `possibly_orphaned`.
 
 use super::local_run::{CoordinatorSettings, LocalRunCoordinator};
-use super::run_recorder::{redact_events, redact_run, RedactingSink, RedactingWriter, RunRecorder};
+use super::run_recorder::{
+    attach_excerpts, redact_events, redact_run, RedactingSink, RedactingWriter, RunRecorder,
+};
 use crate::domain::execution::run::PendingEvent;
 use crate::domain::execution::store::{
     EventPage, LogSlice, LogSliceRequest, RunStoreError, MAX_EVENT_PAGE,
@@ -290,13 +292,18 @@ impl ActiveRun {
             Arc::clone(&self.recorder) as Arc<_>,
             self.redactor.clone(),
         ));
-        // Aborted when this future ends or is dropped, so that a dropped run
-        // never keeps the writer (and the owner lock) alive in the watcher.
-        let watcher = AbortOnDrop(tokio::spawn(watch_cancel(
+        // Stopped and awaited once the coordinator returns, so that a cancel
+        // record it is writing completes before the final writes (aborting it
+        // mid-write could leave an orphaned snapshot write that lands after
+        // them). Aborted only when this future is dropped, so that a dropped
+        // run never keeps the writer (and the owner lock) alive.
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let watcher = AbortOnDrop(Some(tokio::spawn(watch_cancel(
             Arc::clone(&self.recorder),
             Arc::clone(&self.writer),
             cancel.clone(),
-        )));
+            stopped,
+        ))));
         let coordinator = LocalRunCoordinator::new(Arc::clone(&self.runner), self.settings);
         let result = coordinator
             .execute(
@@ -306,9 +313,10 @@ impl ActiveRun {
                 Arc::clone(&self.recorder) as Arc<_>,
             )
             .await;
-        drop(watcher);
-        // A cancel the watcher saw but had not recorded yet is recorded
-        // after the run ended, which is a no-op on a terminal run.
+        // The receiver is alive until the watcher returns; a send error only
+        // means it already did.
+        let _ = stop.send(());
+        watcher.join().await;
 
         let outcome = match result {
             Err(rejection) => {
@@ -359,24 +367,41 @@ impl ActiveRun {
     }
 }
 
-/// Aborts a task when dropped.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+/// Aborts a task when dropped before it was joined.
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortOnDrop {
+    /// Wait for the task to end.
+    async fn join(mut self) {
+        if let Some(handle) = self.0.take() {
+            if let Err(error) = handle.await {
+                tracing::error!(%error, "the cancel watcher failed");
+            }
+        }
+    }
+}
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
-        self.0.abort();
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
     }
 }
 
 /// Watch for a cancel: the caller's token, or a request recorded in the
 /// run's state by another process. Records `run.cancel_requested` once.
+/// Returns without recording when `stop` fires first (the run has ended).
 async fn watch_cancel(
     recorder: Arc<RunRecorder>,
     writer: Arc<dyn RunWriter>,
     cancel: CancellationToken,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
 ) {
     loop {
         tokio::select! {
+            biased;
+            _ = &mut stop => return,
             () = cancel.cancelled() => break,
             () = tokio::time::sleep(CANCEL_POLL_INTERVAL) => {
                 match writer.cancel_requested().await {
@@ -418,6 +443,7 @@ pub async fn recover(
         let events = run
             .interrupt(Utc::now())
             .map_err(|e| RunStoreError::Corrupt(e.to_string()))?;
+        attach_excerpts(store, &mut run).await;
         let records = number(id, writer.last_seq(), events);
         writer
             .append_events(&redact_events(redactor, &records))
@@ -653,15 +679,18 @@ mod tests {
     }
 
     /// Wraps a [`FileRunStore`]; its writers fail to save a terminal
-    /// snapshot `failures` times.
+    /// snapshot `failures` times, and a running one `running_failures`
+    /// times.
     struct FaultyStore {
         inner: FileRunStore,
         failures: Arc<Mutex<usize>>,
+        running_failures: Arc<Mutex<usize>>,
     }
 
     struct FaultyWriter {
         inner: Box<dyn RunWriter>,
         failures: Arc<Mutex<usize>>,
+        running_failures: Arc<Mutex<usize>>,
     }
 
     /// Consume one injected failure, if any are left.
@@ -689,6 +718,12 @@ mod tests {
             if run.status().is_terminal() && take_failure(&self.failures) {
                 return Err(RunStoreError::io("write run.json", "injected disk failure"));
             }
+            if run.status() == RunState::Running && take_failure(&self.running_failures) {
+                return Err(RunStoreError::io(
+                    "write run.json",
+                    "injected mid-run failure",
+                ));
+            }
             self.inner.save(run).await
         }
         async fn write_log(&self, key: LogKey, data: &[u8]) -> Result<(), RunStoreError> {
@@ -712,6 +747,7 @@ mod tests {
             Ok(Box::new(FaultyWriter {
                 inner: self.inner.create(run, events).await?,
                 failures: Arc::clone(&self.failures),
+                running_failures: Arc::clone(&self.running_failures),
             }))
         }
         async fn load(&self, id: RunId) -> Result<StoredRun, RunStoreError> {
@@ -773,9 +809,18 @@ mod tests {
     }
 
     async fn run_with_failures(root: &Path, failures: usize) -> Result<Run, LocalRunError> {
+        run_with_faults(root, failures, 0).await
+    }
+
+    async fn run_with_faults(
+        root: &Path,
+        failures: usize,
+        running_failures: usize,
+    ) -> Result<Run, LocalRunError> {
         let store = Arc::new(FaultyStore {
             inner: FileRunStore::new(root),
             failures: Arc::new(Mutex::new(failures)),
+            running_failures: Arc::new(Mutex::new(running_failures)),
         });
         let active = service(store)
             .begin(Arc::new(ScriptedRunner), start(root, &["ok"]))
@@ -803,6 +848,25 @@ mod tests {
         let last = events.last().unwrap();
         assert_eq!(last.kind, RunEventType::RunFinished);
         assert_eq!(last.data["status"], "error", "the last run.finished wins");
+    }
+
+    #[tokio::test]
+    async fn a_mid_run_write_failure_ends_the_run_error_with_its_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let run = run_with_faults(&root, 0, 1).await.unwrap();
+        assert_eq!(run.status(), RunState::Error);
+        assert!(
+            run.error()
+                .is_some_and(|e| e.contains("injected mid-run failure")),
+            "{:?}",
+            run.error()
+        );
+        let stored = RunQueries::new(Arc::new(FileRunStore::new(&root)))
+            .get("latest")
+            .await
+            .unwrap();
+        assert_eq!(stored, run, "the reason is persisted");
     }
 
     #[tokio::test]

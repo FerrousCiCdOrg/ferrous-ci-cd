@@ -134,10 +134,35 @@ impl StreamRedactor {
         }
         let mut input = std::mem::take(&mut self.carry);
         input.extend_from_slice(chunk);
+        let (out, carry) = self.scan(&input, false);
+        self.carry = carry;
+        out
+    }
+
+    /// The stream ended: redact and return the held-back bytes.
+    pub fn finish(&mut self) -> Vec<u8> {
+        let input = std::mem::take(&mut self.carry);
+        self.scan(&input, true).0
+    }
+
+    /// Replace secrets in `input`. Unless `last`, a remainder that a longer
+    /// secret could still complete is returned as the carry instead, even
+    /// when a shorter secret already matches it: `abcdef` with the secrets
+    /// `abcd` and `abcdefgh` waits for the next chunk rather than emitting
+    /// `***ef` and leaking the rest of the longer secret.
+    fn scan(&self, input: &[u8], last: bool) -> (Vec<u8>, Vec<u8>) {
         let mut out = Vec::with_capacity(input.len());
         let mut i = 0;
         'scan: while i < input.len() {
             let rest = &input[i..];
+            if !last
+                && self
+                    .secrets
+                    .iter()
+                    .any(|s| s.len() > rest.len() && s.starts_with(rest))
+            {
+                return (out, rest.to_vec());
+            }
             for secret in self.secrets.iter() {
                 if rest.starts_with(secret) {
                     out.extend_from_slice(REDACTED.as_bytes());
@@ -145,25 +170,10 @@ impl StreamRedactor {
                     continue 'scan;
                 }
             }
-            // `rest` may be the start of a secret that the next chunk
-            // completes: keep it back.
-            if self
-                .secrets
-                .iter()
-                .any(|s| s.len() > rest.len() && s.starts_with(rest))
-            {
-                self.carry = rest.to_vec();
-                return out;
-            }
             out.push(input[i]);
             i += 1;
         }
-        out
-    }
-
-    /// The stream ended: the held-back bytes were not a secret.
-    pub fn finish(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.carry)
+        (out, Vec::new())
     }
 }
 
@@ -211,6 +221,25 @@ mod tests {
         assert_eq!(stream.carry.len(), 5);
         let out = stream.push(b"Z");
         assert_eq!(out, b"abcdeZ");
+    }
+
+    #[test]
+    fn a_secret_that_starts_with_a_shorter_one_is_replaced_whole() {
+        let r = redactor(&["abcd", "abcdefgh"]);
+        for split in 1..12 {
+            let text = b"x abcdefgh y abcd z abcdef";
+            let mut stream = r.stream();
+            let mut out = Vec::new();
+            for chunk in text.chunks(split) {
+                out.extend(stream.push(chunk));
+            }
+            out.extend(stream.finish());
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                "x *** y *** z ***ef",
+                "chunks of {split}"
+            );
+        }
     }
 
     #[test]

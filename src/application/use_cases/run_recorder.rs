@@ -392,44 +392,44 @@ impl RunRecorder {
                 self.note_error(&message);
                 message
             })?;
-        self.attach_excerpts(&mut state.run).await;
+        attach_excerpts(self.store.as_ref(), &mut state.run).await;
         self.commit(&state.run, events).await.map_err(|e| {
             let message = e.to_string();
             self.note_error(&message);
             message
         })
     }
+}
 
-    /// Fill each failure's excerpt: the last lines of its step's stderr
-    /// (stdout when stderr is empty), at most [`EXCERPT_LINES`] lines and
-    /// [`EXCERPT_BYTES`] bytes. A log that cannot be read leaves the excerpt
-    /// empty; the failure itself is still reported.
-    async fn attach_excerpts(&self, run: &mut Run) {
-        let failures = run.failures().to_vec();
-        for (index, failure) in failures.iter().enumerate() {
-            for stream in [OutputStream::Stderr, OutputStream::Stdout] {
-                let request = LogSliceRequest {
-                    job: failure.job.clone(),
-                    attempt: failure.attempt,
-                    step: failure.step,
-                    stream,
-                    range: LogRange::Tail {
-                        lines: EXCERPT_LINES,
-                    },
-                };
-                match self.store.read_log(run.run_id(), &request).await {
-                    Ok(slice) if !slice.data.is_empty() => {
-                        run.set_failure_excerpt(
-                            index,
-                            excerpt(stream, &slice.data, slice.first_line.unwrap_or(1)),
-                        );
-                        break;
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        tracing::warn!(%error, job = %failure.job, "cannot read the failure excerpt");
-                        break;
-                    }
+/// Fill each failure's excerpt: the last lines of its step's stderr
+/// (stdout when stderr is empty), at most [`EXCERPT_LINES`] lines and
+/// [`EXCERPT_BYTES`] bytes. A log that cannot be read leaves the excerpt
+/// empty; the failure itself is still reported.
+pub(crate) async fn attach_excerpts(store: &dyn RunRepository, run: &mut Run) {
+    let failures = run.failures().to_vec();
+    for (index, failure) in failures.iter().enumerate() {
+        for stream in [OutputStream::Stderr, OutputStream::Stdout] {
+            let request = LogSliceRequest {
+                job: failure.job.clone(),
+                attempt: failure.attempt,
+                step: failure.step,
+                stream,
+                range: LogRange::Tail {
+                    lines: EXCERPT_LINES,
+                },
+            };
+            match store.read_log(run.run_id(), &request).await {
+                Ok(slice) if !slice.data.is_empty() => {
+                    run.set_failure_excerpt(
+                        index,
+                        excerpt(stream, &slice.data, slice.first_line.unwrap_or(1)),
+                    );
+                    break;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(%error, job = %failure.job, "cannot read the failure excerpt");
+                    break;
                 }
             }
         }
