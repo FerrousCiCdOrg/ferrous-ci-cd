@@ -161,6 +161,13 @@ Infrastructure Layer; the Presentation Layer still goes through the Application
 Layer only (for example, the `migrate` CLI subcommand calls the migration use
 case).
 
+Local execution ([Local Execution Contract](./08-local-execution.md)) adds a
+second, local composition root next to `Application::new` that wires the
+host-process runner, the file-backed run store and the other local adapters
+without loading the server configuration. It falls under the same exception;
+execution port traits are defined in the Domain Layer so that infrastructure
+still implements only domain interfaces.
+
 ### Dependency Inversion Principle
 
 - Repository interfaces are defined in Domain Layer

@@ -14,6 +14,12 @@ By default, configuration files are searched in the following order:
 
 You can specify the configuration file path using the `FERROUS_CONFIG_PATH` environment variable.
 
+Local pipeline commands (`pipeline validate`, `pipeline emit`, `run` and the
+run-inspection commands) do not read this file and do not require a server,
+database or JWT configuration. Their settings come from command-line options;
+see [Local Execution Contract](./08-local-execution.md). The startup validation
+described below applies to the server and server-management commands only.
+
 ## Configuration Structure
 
 ### Complete Configuration Example
