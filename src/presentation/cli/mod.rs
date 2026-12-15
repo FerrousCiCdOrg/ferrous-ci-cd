@@ -3,6 +3,11 @@
 //! Database handlers back the `migrate` subcommand and the automatic
 //! migration step that runs before the server starts. They delegate to the
 //! application-layer [`migration`] use case and only report the outcome.
+//!
+//! [`local`] holds the local run commands (`run`, `runs ...`, `pipeline
+//! validate --format json`), which need no server configuration.
+
+pub mod local;
 
 use tracing::info;
 

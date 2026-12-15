@@ -1,6 +1,7 @@
 //! Application layer - Use cases and application services
 
 pub mod dto;
+pub mod local;
 pub mod use_cases;
 
 use crate::config::Config;

@@ -234,6 +234,71 @@ ferrous-ci-cd pipeline emit examples/pipeline.yaml --format json > pipeline.json
 See [the pipeline definition specification](spec/07-pipeline-definition.md) for
 the full schema and validation rules.
 
+`pipeline validate` exits 0 when the definition is valid and 3 when it is
+invalid or missing; `--format json` prints one `ferrous.validation/v1` (or
+`ferrous.error/v1`) document on stdout.
+
+### Run a Pipeline Locally
+
+`ferrous-ci-cd run` executes a pipeline's commands on your machine, on the
+current working tree **including uncommitted changes**. It needs no server,
+daemon, container engine, database or `config.yaml`, and no registered project
+or agent. Linux and macOS are supported; on other platforms `run` fails with
+`unsupported_platform` (exit 7).
+
+```bash
+# Run .ferrous/pipeline.{yaml,yml,toml,json} of the workspace that contains
+# the current directory (the top of its Git working tree, or the directory)
+ferrous-ci-cd run
+
+# Name a definition, select jobs (their predecessors are added), cap parallelism
+ferrous-ci-cd run ci/pipeline.yaml --job unit-test --max-parallel 2
+
+# Jobs that declare a container `image` are refused unless you opt in to
+# running their commands on the host
+ferrous-ci-cd run examples/pipeline.yaml --ignore-image
+
+# Machine-readable: stdout holds exactly one ferrous.run-result/v1 document
+# (or a ferrous.error/v1 document); progress and diagnostics go to stderr
+ferrous-ci-cd run --json
+ferrous-ci-cd run --format jsonl   # every event, one per line, then the result
+```
+
+The run ID is printed on stderr (`run_id=<uuid>`) before the first job starts.
+Ctrl-C cancels the run gracefully (each running step's process group gets
+`SIGTERM`, then `SIGKILL` after 10 seconds); a second Ctrl-C kills at once,
+and a third exits without waiting (the run is then recorded as `interrupted`).
+Host execution is **not a sandbox**: commands run with your user's full access.
+
+Runs are recorded under `.ferrous/state/` (which ignores itself in Git) and
+can be inspected from any other terminal. `<run>` is a run ID, a unique prefix
+of at least 8 characters, or `latest` (the default):
+
+```bash
+ferrous-ci-cd runs list
+ferrous-ci-cd runs show latest --json             # ferrous.run-result/v1
+ferrous-ci-cd runs events latest --after 10       # events after cursor 10
+ferrous-ci-cd runs events latest --follow --format jsonl
+ferrous-ci-cd runs logs latest unit-test --stream stderr   # the failed step by default
+ferrous-ci-cd runs logs latest unit-test --step 0 --tail 50
+ferrous-ci-cd runs cancel latest                  # the owner stops within a second
+```
+
+| Exit code | Meaning |
+|---|---|
+| 0 | `run`: the run succeeded. Other commands: the request succeeded |
+| 1 | `run`: the run failed |
+| 2 | Usage error (`invalid_argument`, for example an unknown `--job`) |
+| 3 | Invalid or missing definition |
+| 4 | Refused by policy (trust and authorization records, #101) |
+| 5 | Run not found or ambiguous |
+| 6 | Another run of the workspace is active (`workspace_busy`) |
+| 7 | Ferrous error (`state_io`, `internal`, `unsupported_platform`, run `error` or `interrupted`) |
+| 130 | The run was cancelled |
+
+See [the local execution contract](spec/08-local-execution.md) for the result,
+event and error documents and the full command surface.
+
 ### CLI Usage
 
 ```bash

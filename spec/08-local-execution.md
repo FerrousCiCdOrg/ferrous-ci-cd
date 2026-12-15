@@ -315,9 +315,13 @@ The **workspace root** is the top level of the Git working tree that contains
 the current directory (a linked worktree is its own workspace), or the current
 directory when there is no Git working tree. Every per-workspace rule (one
 active run, retention, trust, `latest`) is keyed by its canonical absolute
-path. The definition file given to `run` must be inside the workspace root;
-when none is given, the default lookup is defined by #102 and shared by every
-client through the same use case.
+path. The definition file given to `run` must be inside the workspace root
+(otherwise `invalid_argument`). When none is given, the default is whichever
+one of `.ferrous/pipeline.yaml`, `.ferrous/pipeline.yml`,
+`.ferrous/pipeline.toml` and `.ferrous/pipeline.json` exists under the
+workspace root: none is `definition_not_found`, more than one is
+`invalid_argument`. Every client resolves it through the same local
+composition root (`LocalApplication::load_definition`, #102).
 
 ### Source identity
 
@@ -446,7 +450,8 @@ cancellation and policy blocks are never retried.
   tree: on Unix every step runs in its own process group, which receives
   SIGTERM, then SIGKILL after a 10 second grace period. Pending jobs become
   `skipped` with `run_cancelled`.
-- A second SIGINT to the CLI skips the grace period.
+- A second SIGINT to the CLI skips the grace period; a third ends the CLI
+  without waiting (#102, "Client contract").
 - When a step's shell exits (for any reason), every process still in the
   step's process group receives SIGKILL, so a background process started by a
   step (`server &`) never outlives it or holds its output pipes open. A process
@@ -672,12 +677,21 @@ Every failed request, in every client, is reported as:
 ```
 
 First-release codes: `invalid_argument` (a bad request field or option, such
-as an unknown `--job` name, reported with diagnostic `unknown_job_selected`, or
-a log slice limit above its maximum), `invalid_definition`,
+as an unknown `--job` name, reported with diagnostic `unknown_job_selected`, a
+definition file outside the workspace, or a log slice limit above its
+maximum), `invalid_definition`,
 `definition_not_found`, `untrusted_definition`, `unauthorized_side_effect`,
 `workspace_busy` (also: a rerun of a non-terminal parent), `run_not_found`,
 `ambiguous_run_id`, `unsupported_platform`, `state_io`, `internal`. A run that executed and failed is **not** an error: it is a result
 document with `status: failed`.
+
+- A plan whose only errors are `unknown_job_selected` is `invalid_argument`;
+  any other plan error is `invalid_definition`. Both carry every diagnostic.
+- A workspace that cannot be read or resolved (the source identity cannot be
+  computed, or the root vanished between allocation and the first job,
+  `WorkspaceUnavailable`) is `state_io`, like a failed state write: it is a
+  filesystem failure around the run, not a verdict on the definition (#102).
+- `retryable` is true only for `workspace_busy`.
 
 ## Client contract
 
@@ -687,18 +701,48 @@ derivation, redaction or policy.
 
 | Use case | CLI (#102) | MCP tool (#105) | Blocking |
 |---|---|---|---|
-| Validate | `pipeline validate <file> --format json` | `validate_workflow` | Returns diagnostics |
+| Validate | `pipeline validate <file> [--format human\|json]` | `validate_workflow` | Returns diagnostics |
 | Start | `run [<file>] [--job <name>]… [--max-parallel N] [--ignore-image] [--format human\|json\|jsonl]` | `start_run` | CLI: foreground, prints the run ID first; MCP: returns `{ run_id }` immediately |
-| Get | `runs show <run>` | `get_run` | No |
+| Get | `runs show [<run>]` | `get_run` | No |
 | List | `runs list` | `list_runs` | No |
-| Events | `runs events <run> --after <seq> [--follow]` | `get_events` | Only with `--follow` |
-| Logs | `runs logs <run> <job> [--step N] [--stream …] [--tail N]` | `get_job_log` | No |
-| Cancel | `runs cancel <run>` | `cancel_run` | Returns once the request is recorded |
+| Events | `runs events [<run>] [--after <seq>] [--limit N] [--follow] [--format human\|json\|jsonl]` | `get_events` | Only with `--follow` |
+| Logs | `runs logs <run> <job> [--attempt N] [--step N] [--stream stdout\|stderr] [--tail N \| --offset B --limit B] [--follow]` | `get_job_log` | Only with `--follow` |
+| Cancel | `runs cancel [<run>]` | `cancel_run` | Returns once the request is recorded |
 | Rerun | `rerun <run> [--job <name>]…` (default: failed jobs) | `rerun_job` | As Start |
 | Verdict | `verdict [<run>]` | `get_verdict` | No; recomputes freshness |
 
-Command names above are the contract's proposal; #102 may rename CLI
-subcommands but must keep the use-case semantics and the JSON documents.
+The CLI commands above are implemented by #102 (`src/presentation/cli/local.rs`
+over the local composition root `src/application/local.rs`); rerun and verdict
+are #104's and #103's. A `<run>` in brackets defaults to `latest`. Every
+command accepts `--json` as a shorthand for `--format json`. The local
+commands are dispatched before, and never read, the server configuration.
+
+- `runs logs` defaults to the job's last attempt and, within it, to the first
+  step that did not succeed, else the last step that ran; `--stream` defaults
+  to `stdout` and the range to the first 1 MiB. Human output is the raw
+  (redacted) bytes. A `--step` the attempt does not have and a `--limit` of
+  0 are `invalid_argument`. With `--follow`, a job that has not started yet
+  is waited for while the run is not terminal.
+- `runs events --follow` resolves `latest` once and ends after the run is
+  terminal (a run whose owner is gone is recovered as `interrupted`, which
+  ends the follow too). `--follow` with `--format json` is `invalid_argument`.
+- `run` with `--format human` prints progress (one line per event) on stderr
+  and a summary on stdout; with `json` and `jsonl` the run ID line is still on
+  stderr. SIGINT and SIGTERM cancel the run gracefully; a second one cancels
+  immediately (no grace period); a third one ends the CLI at once with exit
+  130 without waiting for the run, which the next reader recovers as
+  `interrupted`.
+
+The inspect commands' JSON replies, other than the result and event
+documents, are versioned like them (additive changes keep the version):
+
+| Command | Document | Fields |
+|---|---|---|
+| `runs list` | `ferrous.run-list/v1` | `runs`: `run_id`, `parent_run_id`, `status`, `partial`, `created_at`, `duration_ms`, `definition` (path), `commit_ready` (run-time verdict, `null` until finished); newest first |
+| `runs events` (no `--follow`) | `ferrous.event-page/v1` | `run_id`, `events` (`ferrous.run-event/v1`), `next_after` |
+| `runs logs` | `ferrous.log-slice/v1` (one per read; one per line with `--follow`) | `run_id`, `job`, `attempt`, `step`, `stream`, `data` (lossy UTF-8), `offset`, `next_offset`, `eof`, `dropped`, `total_bytes`, `first_line` |
+| `runs cancel` | `ferrous.cancel/v1` | `run_id`, `status` (when handled), `requested` (false for a terminal run) |
+| `pipeline validate` | `ferrous.validation/v1` | `valid: true`, `path`, `file_digest`, `ir_digest`, `summary` (`version`, `stages`, `jobs`, `triggers`), `diagnostics`; an invalid definition is a `ferrous.error/v1` document |
 
 - With `--format json`, stdout holds exactly one result (or error) document and
   nothing else; with `jsonl`, one event per line followed by the result
@@ -725,9 +769,8 @@ subcommands but must keep the use-case semantics and the JSON documents.
 computed and is not commit-ready, so a Git hook can call it directly; a request
 that fails (no run, state error) uses the codes above.
 
-`pipeline validate` (PR #84) currently exits 1 on an invalid definition. #102
-moves it to code 3 when it adds `--format json`, and updates
-`tests/pipeline_cli_tests.rs` accordingly.
+`pipeline validate` exits 3 on an invalid or missing definition, in every
+format (#102; it exited 1 before).
 
 ## Reruns and reuse
 
@@ -1059,7 +1102,9 @@ this contract does not edit them.
 ## Version Information
 
 - **Document Version**: 1.0.0
-- **Last Updated**: 2026-12-15 (#100: run state clarifications — `running`
+- **Last Updated**: 2026-12-15 (#102: the CLI surface, default definition
+  lookup, inspect documents, `state_io` for an unreadable workspace,
+  `pipeline validate` exit 3; #100: run state clarifications — `running`
   starts at `run.started`, event types per job and step, the final-write
   failure outcome, file layout and durability, log segments, `first_line`)
 - **Target System Version**: 0.1.0

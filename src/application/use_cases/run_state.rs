@@ -66,15 +66,20 @@ pub enum LocalRunError {
 
 impl LocalRunError {
     /// The `ferrous.error/v1` code.
+    ///
+    /// A workspace that cannot be read or resolved (inspection failed, or the
+    /// root vanished before the first job) is `state_io`: like a failed state
+    /// write, it is a filesystem failure around the run, not a verdict on the
+    /// definition (spec 08, "Error document").
     pub fn code(&self) -> &'static str {
         match self {
             Self::Store(error) => error.code(),
-            Self::Workspace(_) => "internal",
             Self::Refused { rejection, .. } => match rejection {
                 PreflightRejection::UnsupportedPlatform { .. } => "unsupported_platform",
+                PreflightRejection::WorkspaceUnavailable { .. } => "state_io",
                 _ => "invalid_definition",
             },
-            Self::FinalStateLost { .. } => "state_io",
+            Self::Workspace(_) | Self::FinalStateLost { .. } => "state_io",
         }
     }
 

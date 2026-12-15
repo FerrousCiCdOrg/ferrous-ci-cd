@@ -6,8 +6,10 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use ferrous_ci_cd::domain::PipelineConfig;
 use ferrous_ci_cd::infrastructure::pipeline_source::{self, PipelineFormat};
+use ferrous_ci_cd::presentation::cli::local::{self, Format, RunArgs, RunsCommand};
 use ferrous_ci_cd::{init, Config};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use tracing::info;
 
 /// Ferrous CI/CD - A modern CI/CD system built with Rust
@@ -71,14 +73,44 @@ enum Commands {
         #[command(subcommand)]
         command: PipelineCommands,
     },
+
+    /// Run a pipeline on this machine, on the current working tree
+    ///
+    /// Executes the definition's commands as host processes (not a sandbox)
+    /// in the workspace that contains the current directory, uncommitted
+    /// changes included. Needs no server, daemon, container engine or
+    /// database. The run ID is printed on stderr (`run_id=<uuid>`) before
+    /// the first job starts; state is kept under `.ferrous/state/`.
+    ///
+    /// Exit codes: 0 succeeded, 1 failed, 2 usage error, 3 invalid or
+    /// missing definition, 6 another run is active, 7 Ferrous error (state,
+    /// unsupported platform, run status error or interrupted), 130 cancelled.
+    Run(RunArgs),
+
+    /// Inspect and cancel local runs of this workspace
+    ///
+    /// Exit codes: 0 the request succeeded (whatever the run's status), 2
+    /// usage error, 5 run not found or ambiguous, 7 Ferrous error.
+    Runs {
+        #[command(subcommand)]
+        command: RunsCommand,
+    },
 }
 
 #[derive(Subcommand, Debug)]
 enum PipelineCommands {
     /// Check that a pipeline definition parses and holds together
+    ///
+    /// Exits 0 when the definition is valid and 3 when it is invalid or
+    /// missing. With `--format json`, stdout holds one `ferrous.validation/v1`
+    /// or `ferrous.error/v1` document.
     Validate {
         /// Pipeline definition file (.yaml, .yml, .toml or .json)
         file: PathBuf,
+
+        /// Output format
+        #[arg(long, value_enum, default_value_t = Format::Human)]
+        format: Format,
     },
 
     /// Print a pipeline definition in the canonical intermediate representation
@@ -197,12 +229,31 @@ enum BuildCommands {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> Result<ExitCode> {
     // Parse command line arguments
     let cli = Cli::parse();
 
     // Initialize the system
     init()?;
+
+    // Pipeline definitions and local runs need no server configuration, so
+    // these subcommands are dispatched before the config is loaded (spec 08:
+    // local commands never read `config.yaml`, a database or JWT settings).
+    let command = match cli.command {
+        Some(Commands::Pipeline {
+            command: PipelineCommands::Validate { file, format },
+        }) => return Ok(ExitCode::from(local::validate(&file, format).await)),
+        Some(Commands::Pipeline { command }) => {
+            // Loading reads the file synchronously; keep it off the async workers.
+            tokio::task::spawn_blocking(move || handle_pipeline_command(&command))
+                .await
+                .context("the pipeline command panicked")??;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Some(Commands::Run(args)) => return Ok(ExitCode::from(local::run(args).await)),
+        Some(Commands::Runs { command }) => return Ok(ExitCode::from(local::runs(command).await)),
+        other => other,
+    };
 
     // Set verbosity
     let log_level = match cli.verbose {
@@ -212,18 +263,6 @@ async fn main() -> Result<()> {
     };
 
     info!("Starting Ferrous CI/CD with log level: {}", log_level);
-
-    // A pipeline definition is an ordinary file. Reading one needs no server
-    // configuration, so this subcommand is dispatched before the config is loaded.
-    let command = match cli.command {
-        Some(Commands::Pipeline { command }) => {
-            // Loading reads the file synchronously; keep it off the async workers.
-            return tokio::task::spawn_blocking(move || handle_pipeline_command(&command))
-                .await
-                .context("the pipeline command panicked")?;
-        }
-        other => other,
-    };
 
     // Load configuration
     let config = Config::from_file(&cli.config)?;
@@ -245,10 +284,12 @@ async fn main() -> Result<()> {
         Some(Commands::Build { command }) => {
             handle_build_command(config, command).await?;
         }
-        Some(Commands::Pipeline { .. }) => unreachable!("dispatched before the config is loaded"),
+        Some(Commands::Pipeline { .. } | Commands::Run(_) | Commands::Runs { .. }) => {
+            unreachable!("dispatched before the config is loaded")
+        }
     }
 
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Load and validate a pipeline definition, naming the file in any error
@@ -259,18 +300,8 @@ fn load_pipeline(file: &Path) -> Result<PipelineConfig> {
 
 fn handle_pipeline_command(command: &PipelineCommands) -> Result<()> {
     match command {
-        PipelineCommands::Validate { file } => {
-            let config = load_pipeline(file)?;
-            let jobs: usize = config.stages.iter().map(|stage| stage.jobs.len()).sum();
-
-            println!(
-                "{} is valid: version {}, {} stage(s), {} job(s), {} trigger(s)",
-                file.display(),
-                config.version,
-                config.stages.len(),
-                jobs,
-                config.triggers.len()
-            );
+        PipelineCommands::Validate { .. } => {
+            unreachable!("validate is a local command, dispatched in main")
         }
         PipelineCommands::Emit { file, format } => {
             let config = load_pipeline(file)?;

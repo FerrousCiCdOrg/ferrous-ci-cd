@@ -50,6 +50,23 @@ impl FsWorkspaceInspector {
         fs::canonicalize(&root)
             .map_err(|e| WorkspaceInspectionError(format!("resolve {}: {e}", root.display())))
     }
+
+    /// The current branch of the workspace at `root`, without computing the
+    /// source digest: `None` without Git, on a detached `HEAD`, or when the
+    /// repository cannot be read. Plans evaluate `when.branch` against it
+    /// (spec 08, "Conditions"). Blocking; call it off the async workers.
+    pub fn current_branch(root: &Path) -> Option<String> {
+        let repo = open_repository(root)?;
+        current_branch(&repo)
+    }
+}
+
+/// The branch `HEAD` points at, if it is symbolic.
+fn current_branch(repo: &Repository) -> Option<String> {
+    repo.find_reference("HEAD")
+        .ok()
+        .and_then(|r| r.symbolic_target().ok().flatten().map(str::to_string))
+        .and_then(|t| t.strip_prefix("refs/heads/").map(str::to_string))
 }
 
 #[async_trait]
@@ -112,11 +129,7 @@ fn identity(root: &Path) -> Result<SourceIdentity, WorkspaceInspectionError> {
         .ok()
         .and_then(|h| h.peel_to_commit().ok())
         .map(|c| c.id().to_string());
-    let branch = repo
-        .find_reference("HEAD")
-        .ok()
-        .and_then(|r| r.symbolic_target().ok().flatten().map(str::to_string))
-        .and_then(|t| t.strip_prefix("refs/heads/").map(str::to_string));
+    let branch = current_branch(&repo);
     let dirty = !repo
         .statuses(Some(&mut status_options()))
         .map_err(|e| git_error(&e))?
