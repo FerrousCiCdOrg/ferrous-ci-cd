@@ -152,7 +152,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     // Initialize the system
-    init().await?;
+    init()?;
 
     // Load configuration
     let config = Config::from_file(&cli.config)?;

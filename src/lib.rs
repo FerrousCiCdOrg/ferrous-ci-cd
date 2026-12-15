@@ -6,6 +6,19 @@
 #![warn(clippy::all)]
 #![warn(clippy::pedantic)]
 #![allow(clippy::module_name_repetitions)]
+// Lint policy (Issue #118): `clippy::pedantic` stays on, but the following
+// pedantic lints are allowed crate-wide because they flag documentation and
+// attribute boilerplate rather than defects:
+// - `must_use_candidate`: would put `#[must_use]` on nearly every getter and
+//   constructor of the domain model; reserve it for APIs where dropping the
+//   result is a likely bug.
+// - `missing_errors_doc`: almost every fallible function returns the crate's
+//   `Result`, whose error variants are documented on `crate::Error`;
+//   repeating an `# Errors` section on each one adds noise, not information.
+// Every other pedantic finding is fixed in place, or allowed locally next to
+// the code with a justification.
+#![allow(clippy::must_use_candidate)]
+#![allow(clippy::missing_errors_doc)]
 #![allow(missing_docs)] // TODO: Add comprehensive documentation
 
 pub mod application;
@@ -30,12 +43,19 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// # Errors
 ///
 /// Returns an error if initialization fails
-pub async fn init() -> Result<()> {
+///
+/// # Panics
+///
+/// Panics if a global tracing subscriber has already been installed.
+pub fn init() -> Result<()> {
     // Initialize tracing
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::from_default_env()
-                .add_directive("ferrous_ci_cd=info".parse().unwrap()),
+            tracing_subscriber::EnvFilter::from_default_env().add_directive(
+                "ferrous_ci_cd=info"
+                    .parse()
+                    .expect("static tracing directive is valid"),
+            ),
         )
         .with_target(false)
         .with_thread_ids(true)
@@ -58,7 +78,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_init() {
-        let result = init().await;
+        let result = init();
         assert!(result.is_ok());
     }
 }

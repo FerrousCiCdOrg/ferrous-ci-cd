@@ -113,8 +113,8 @@ impl Build {
             project_id: project_id.clone(),
             number,
             status: BuildStatus::Pending,
-            commit_sha: commit_sha.clone(),
-            branch: branch.clone(),
+            commit_sha,
+            branch,
             commit_message: None,
             commit_author: None,
             agent_id: None,
@@ -183,13 +183,14 @@ impl Build {
 
         self.status = BuildStatus::Running;
         self.agent_id = Some(agent_id.clone());
-        self.started_at = Some(Utc::now());
+        let started_at = Utc::now();
+        self.started_at = Some(started_at);
         self.updated_at = Utc::now();
 
         self.events.push(DomainEvent::BuildStarted {
             build_id: self.id.clone(),
             agent_id,
-            started_at: self.started_at.unwrap(),
+            started_at,
         });
 
         Ok(())
@@ -202,13 +203,14 @@ impl Build {
         }
 
         self.status = BuildStatus::Success;
-        self.completed_at = Some(Utc::now());
+        let completed_at = Utc::now();
+        self.completed_at = Some(completed_at);
         self.updated_at = Utc::now();
 
         self.events.push(DomainEvent::BuildCompleted {
             build_id: self.id.clone(),
             status: BuildStatus::Success,
-            completed_at: self.completed_at.unwrap(),
+            completed_at,
         });
 
         Ok(())
@@ -222,13 +224,14 @@ impl Build {
 
         self.status = BuildStatus::Failed;
         self.error_message = Some(error);
-        self.completed_at = Some(Utc::now());
+        let completed_at = Utc::now();
+        self.completed_at = Some(completed_at);
         self.updated_at = Utc::now();
 
         self.events.push(DomainEvent::BuildCompleted {
             build_id: self.id.clone(),
             status: BuildStatus::Failed,
-            completed_at: self.completed_at.unwrap(),
+            completed_at,
         });
 
         Ok(())
@@ -241,12 +244,13 @@ impl Build {
         }
 
         self.status = BuildStatus::Cancelled;
-        self.completed_at = Some(Utc::now());
+        let completed_at = Utc::now();
+        self.completed_at = Some(completed_at);
         self.updated_at = Utc::now();
 
         self.events.push(DomainEvent::BuildCancelled {
             build_id: self.id.clone(),
-            cancelled_at: self.completed_at.unwrap(),
+            cancelled_at: completed_at,
         });
 
         Ok(())

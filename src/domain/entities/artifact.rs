@@ -20,6 +20,9 @@ pub struct Artifact {
     path: String,
 
     /// Artifact type
+    // `type` is a keyword and the serialized field name is part of the
+    // persisted format, so keep the domain term instead of renaming it.
+    #[allow(clippy::struct_field_names)]
     artifact_type: ArtifactType,
 
     /// File size in bytes
@@ -233,7 +236,7 @@ mod tests {
         // Empty name
         let invalid = Artifact::new(
             BuildId::new(),
-            "".to_string(),
+            String::new(),
             "/path".to_string(),
             100,
             "checksum".to_string(),

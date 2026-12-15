@@ -240,8 +240,8 @@ impl Job {
     }
 
     /// Append logs
-    pub fn append_logs(&mut self, logs: String) {
-        self.logs.push_str(&logs);
+    pub fn append_logs(&mut self, logs: &str) {
+        self.logs.push_str(logs);
         self.updated_at = Utc::now();
     }
 
@@ -351,8 +351,8 @@ mod tests {
     fn test_job_logs() {
         let mut job = create_test_job();
 
-        job.append_logs("Line 1\n".to_string());
-        job.append_logs("Line 2\n".to_string());
+        job.append_logs("Line 1\n");
+        job.append_logs("Line 2\n");
 
         assert!(job.logs.contains("Line 1"));
         assert!(job.logs.contains("Line 2"));

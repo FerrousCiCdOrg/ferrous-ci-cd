@@ -7,7 +7,7 @@ use ferrous_ci_cd::{init, Config};
 
 #[tokio::test]
 async fn test_initialization() {
-    let result = init().await;
+    let result = init();
     assert!(result.is_ok(), "Initialization should succeed");
 }
 
@@ -25,7 +25,7 @@ async fn test_system_startup() {
     // Verify services are available
     assert!(fixture
         .pipeline_service
-        .get_project_pipelines(&common::TestFixture::create_test_project().id())
+        .get_project_pipelines(common::TestFixture::create_test_project().id())
         .await
         .is_ok());
     assert!(fixture.agent_service.find_available_agents().await.is_ok());
