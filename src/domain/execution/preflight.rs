@@ -2,8 +2,10 @@
 //!
 //! These are configuration checks, not confinement: host execution is not a
 //! sandbox (spec 08, "Host execution is not a sandbox"). The plan builder
-//! (#99) runs the same lexical rules over the whole definition; the runner
-//! repeats them so that no caller can reach a spawn without them.
+//! (#99) runs the same lexical rules over the whole definition, through the
+//! per-rule functions below, and reports every violation as a diagnostic; the
+//! attempt service repeats them so that no caller can reach a spawn without
+//! them.
 
 use serde::Serialize;
 use std::path::{Component, Path, PathBuf};
@@ -138,68 +140,150 @@ impl PreflightRejection {
             Self::UnsupportedPlatform { .. } => "unsupported_platform",
         }
     }
+
+    /// The rejection attributed to `job`. A runner's
+    /// [`resolve_working_directory`](super::ports::CommandRunner::resolve_working_directory)
+    /// does not know which job it checks, so its
+    /// [`WorkingDirectoryOutsideWorkspace`](Self::WorkingDirectoryOutsideWorkspace)
+    /// is named here; every other rejection is returned unchanged.
+    #[must_use]
+    pub fn for_job(self, job: &str) -> Self {
+        match self {
+            Self::WorkingDirectoryOutsideWorkspace { path, .. } => {
+                Self::WorkingDirectoryOutsideWorkspace {
+                    job: job.to_string(),
+                    path,
+                }
+            }
+            other => other,
+        }
+    }
 }
 
 /// Lexical checks over an attempt: image, shell, commands and working
 /// directory. Touches no filesystem.
+///
+/// Each rule is also available on its own ([`check_image`], [`check_shell`],
+/// [`check_command`], [`check_environment_entry`], [`check_working_directory`])
+/// so that the plan builder reports the same rules as diagnostics for the
+/// whole definition at once.
 pub fn check_attempt(
     request: &AttemptRequest,
     options: ExecutionOptions,
     runner_shell: &str,
 ) -> Result<(), PreflightRejection> {
-    let job = || request.job.clone();
-    if request.commands.is_empty() {
-        return Err(if request.image.is_some() {
-            PreflightRejection::ImageOnlyJob { job: job() }
+    let job = request.job.as_str();
+    check_image(
+        job,
+        request.image.as_deref(),
+        !request.commands.is_empty(),
+        options,
+    )?;
+    check_shell(job, request.shell.as_deref(), runner_shell)?;
+    for (index, command) in request.commands.iter().enumerate() {
+        check_command(job, index, command)?;
+    }
+    for (name, value) in &request.environment {
+        check_environment_entry(job, name, value)?;
+    }
+    check_working_directory(job, request.working_directory.as_deref())
+}
+
+/// The commands/image rule: a job needs commands, and a declared `image` is
+/// rejected unless the caller opted in with `ignore_image` (spec 08, D5).
+pub fn check_image(
+    job: &str,
+    image: Option<&str>,
+    has_commands: bool,
+    options: ExecutionOptions,
+) -> Result<(), PreflightRejection> {
+    if !has_commands {
+        return Err(if image.is_some() {
+            PreflightRejection::ImageOnlyJob {
+                job: job.to_string(),
+            }
         } else {
-            PreflightRejection::NoCommands { job: job() }
+            PreflightRejection::NoCommands {
+                job: job.to_string(),
+            }
         });
     }
-    if let Some(image) = &request.image {
-        if !options.ignore_image {
-            return Err(PreflightRejection::UnsupportedImage {
-                job: job(),
-                image: image.clone(),
-            });
-        }
+    match image {
+        Some(image) if !options.ignore_image => Err(PreflightRejection::UnsupportedImage {
+            job: job.to_string(),
+            image: image.to_string(),
+        }),
+        _ => Ok(()),
     }
-    if let Some(shell) = &request.shell {
-        if shell != runner_shell {
-            return Err(PreflightRejection::UnsupportedShell {
-                job: job(),
-                requested: shell.clone(),
-                supported: runner_shell.to_string(),
-            });
-        }
+}
+
+/// The shell rule: `None` means the runner's shell; any other shell is
+/// rejected (the IR has no `shell` field yet).
+pub fn check_shell(
+    job: &str,
+    shell: Option<&str>,
+    runner_shell: &str,
+) -> Result<(), PreflightRejection> {
+    match shell {
+        Some(shell) if shell != runner_shell => Err(PreflightRejection::UnsupportedShell {
+            job: job.to_string(),
+            requested: shell.to_string(),
+            supported: runner_shell.to_string(),
+        }),
+        _ => Ok(()),
     }
-    if let Some(index) = request.commands.iter().position(|c| c.contains('\0')) {
-        return Err(PreflightRejection::InvalidCommand { job: job(), index });
+}
+
+/// The command rule: a command cannot contain a NUL byte.
+pub fn check_command(job: &str, index: usize, command: &str) -> Result<(), PreflightRejection> {
+    if command.contains('\0') {
+        Err(PreflightRejection::InvalidCommand {
+            job: job.to_string(),
+            index,
+        })
+    } else {
+        Ok(())
     }
-    if let Some((name, _)) = request
-        .environment
-        .iter()
-        .find(|(name, value)| !is_valid_env_entry(name, value))
-    {
-        return Err(PreflightRejection::InvalidEnvironment {
-            job: job(),
+}
+
+/// The environment rule: see [`is_valid_env_entry`].
+pub fn check_environment_entry(
+    job: &str,
+    name: &str,
+    value: &str,
+) -> Result<(), PreflightRejection> {
+    if is_valid_env_entry(name, value) {
+        Ok(())
+    } else {
+        Err(PreflightRejection::InvalidEnvironment {
+            job: job.to_string(),
             name: name.escape_default().to_string(),
-        });
+        })
     }
-    if let Some(dir) = &request.working_directory {
-        if !is_lexically_inside(dir) {
-            return Err(PreflightRejection::WorkingDirectoryOutsideWorkspace {
-                job: job(),
-                path: dir.clone(),
-            });
+}
+
+/// The lexical working-directory rule: see [`is_lexically_inside`]. The
+/// symbolic-link check needs the filesystem and is the runner's
+/// ([`CommandRunner::resolve_working_directory`](super::ports::CommandRunner::resolve_working_directory)).
+pub fn check_working_directory(
+    job: &str,
+    working_directory: Option<&str>,
+) -> Result<(), PreflightRejection> {
+    match working_directory {
+        Some(dir) if !is_lexically_inside(dir) => {
+            Err(PreflightRejection::WorkingDirectoryOutsideWorkspace {
+                job: job.to_string(),
+                path: dir.to_string(),
+            })
         }
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// Whether an environment entry can be passed to a process unchanged: a
 /// non-empty name without `=` or NUL, and a value without NUL (spec 08,
 /// supported IR subset, `environment`).
-fn is_valid_env_entry(name: &str, value: &str) -> bool {
+pub fn is_valid_env_entry(name: &str, value: &str) -> bool {
     !name.is_empty() && !name.contains(['=', '\0']) && !value.contains('\0')
 }
 

@@ -1,7 +1,7 @@
 //! Step request and outcome types exchanged with a [`CommandRunner`](super::ports::CommandRunner).
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 /// Per-stream output bounds (spec 08, "Logs").
@@ -59,28 +59,100 @@ impl LogSummary {
 
 /// Everything a runner needs to spawn one step.
 ///
-/// Built by [`run_attempt`](super::attempt::run_attempt) after the preflight
-/// checks have passed; a runner does not re-validate it.
+/// Only [`run_attempt`](super::attempt::run_attempt) builds one, after the
+/// preflight checks have passed: the fields are private and there is no public
+/// constructor, so no caller can hand a runner a step that skipped preflight.
+/// A runner reads it through the getters and does not re-validate it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepRequest {
+    job: String,
+    attempt: u32,
+    index: usize,
+    command: String,
+    working_directory: PathBuf,
+    environment: Vec<(String, String)>,
+    timeout: Duration,
+    output_limits: OutputLimits,
+}
+
+/// The parts of a [`StepRequest`], for its crate-private constructor.
+pub(super) struct StepRequestParts {
+    pub(super) job: String,
+    pub(super) attempt: u32,
+    pub(super) index: usize,
+    pub(super) command: String,
+    pub(super) working_directory: PathBuf,
+    pub(super) environment: Vec<(String, String)>,
+    pub(super) timeout: Duration,
+    pub(super) output_limits: OutputLimits,
+}
+
+impl StepRequest {
+    /// Build a request; only the attempt service calls this, after preflight.
+    pub(super) fn new(parts: StepRequestParts) -> Self {
+        let StepRequestParts {
+            job,
+            attempt,
+            index,
+            command,
+            working_directory,
+            environment,
+            timeout,
+            output_limits,
+        } = parts;
+        Self {
+            job,
+            attempt,
+            index,
+            command,
+            working_directory,
+            environment,
+            timeout,
+            output_limits,
+        }
+    }
+
     /// Name of the job the step belongs to.
-    pub job: String,
+    pub fn job(&self) -> &str {
+        &self.job
+    }
+
     /// 1-based attempt number.
-    pub attempt: u32,
+    pub fn attempt(&self) -> u32 {
+        self.attempt
+    }
+
     /// 0-based index of the command within the job.
-    pub index: usize,
+    pub fn index(&self) -> usize {
+        self.index
+    }
+
     /// The command string, verbatim; run as `<shell> -c '<command>'`.
-    pub command: String,
+    pub fn command(&self) -> &str {
+        &self.command
+    }
+
     /// The resolved working directory.
-    pub working_directory: PathBuf,
+    pub fn working_directory(&self) -> &Path {
+        &self.working_directory
+    }
+
     /// Variables set on top of the inherited environment, in precedence
-    /// order (later entries win). Resolving them is the caller's job.
-    pub environment: Vec<(String, String)>,
+    /// order (later entries win).
+    pub fn environment(&self) -> &[(String, String)] {
+        &self.environment
+    }
+
     /// Time the step may run before it is terminated as timed out (what is
     /// left of the job's per-attempt timeout).
-    pub timeout: Duration,
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
     /// Bounds used to compute the step's [`LogSummary`]s.
-    pub output_limits: OutputLimits,
+    pub fn output_limits(&self) -> OutputLimits {
+        self.output_limits
+    }
 }
 
 /// Terminal status of a step (spec 08, "Lifecycle").
