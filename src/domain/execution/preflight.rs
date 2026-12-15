@@ -140,6 +140,24 @@ impl PreflightRejection {
             Self::UnsupportedPlatform { .. } => "unsupported_platform",
         }
     }
+
+    /// The rejection attributed to `job`. A runner's
+    /// [`resolve_working_directory`](super::ports::CommandRunner::resolve_working_directory)
+    /// does not know which job it checks, so its
+    /// [`WorkingDirectoryOutsideWorkspace`](Self::WorkingDirectoryOutsideWorkspace)
+    /// is named here; every other rejection is returned unchanged.
+    #[must_use]
+    pub fn for_job(self, job: &str) -> Self {
+        match self {
+            Self::WorkingDirectoryOutsideWorkspace { path, .. } => {
+                Self::WorkingDirectoryOutsideWorkspace {
+                    job: job.to_string(),
+                    path,
+                }
+            }
+            other => other,
+        }
+    }
 }
 
 /// Lexical checks over an attempt: image, shell, commands and working

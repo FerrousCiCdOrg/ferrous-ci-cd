@@ -253,8 +253,9 @@ pub struct JobOutcome {
     pub attempts: Vec<AttemptOutcome>,
     /// Succeeded after at least one attempt that did not.
     pub flaky: bool,
-    /// Why Ferrous failed around the job, for [`JobStatus::Error`] without
-    /// an attempt (for example a preflight rejection at spawn time).
+    /// Why Ferrous failed around the job (see [`JobOutcome::errored`]), for
+    /// example a preflight rejection at spawn time; that refused attempt is
+    /// recorded with status `error` and every step `not_run`.
     pub error: Option<String>,
     /// When the job started, if it did.
     pub started_at: Option<SystemTime>,
@@ -303,6 +304,31 @@ impl JobOutcome {
             flaky,
             error: None,
             started_at: Some(started_at),
+            duration,
+        }
+    }
+
+    /// A job Ferrous failed around (status `error`, never flaky), with the
+    /// attempts it made before: for example an attempt refused at spawn time
+    /// or a job task that panicked. `error` says why.
+    pub fn errored(
+        job: &PlannedJob,
+        attempts: Vec<AttemptOutcome>,
+        error: impl Into<String>,
+        started_at: Option<SystemTime>,
+        duration: Duration,
+    ) -> Self {
+        Self {
+            key: job.key(),
+            name: job.name().to_string(),
+            stage: job.stage().to_string(),
+            status: JobStatus::Error,
+            skip_reason: None,
+            block_reason: None,
+            attempts,
+            flaky: false,
+            error: Some(error.into()),
+            started_at,
             duration,
         }
     }

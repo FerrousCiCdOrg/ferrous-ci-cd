@@ -76,15 +76,7 @@ pub async fn run_attempt(
             request.working_directory.as_deref(),
         )
         .await
-        .map_err(|rejection| match rejection {
-            PreflightRejection::WorkingDirectoryOutsideWorkspace { path, .. } => {
-                PreflightRejection::WorkingDirectoryOutsideWorkspace {
-                    job: request.job.clone(),
-                    path,
-                }
-            }
-            other => other,
-        })?;
+        .map_err(|rejection| rejection.for_job(&request.job))?;
 
     let started_at = SystemTime::now();
     let start = Instant::now();

@@ -11,11 +11,12 @@
 
 use crate::domain::execution::{
     attempt_environment, decide_start, derive_run_status, required_jobs_verdict, run_attempt,
-    scheduling::is_ready, should_retry, AttemptRequest, CancellationToken, CommandRunner,
-    Diagnostic, ExecutionEvent, ExecutionObserver, ExecutionPlan, JobKey, JobOutcome, JobStatus,
-    ObserverError, OutputLimits, OutputSink, PlannedJob, PreflightRejection, RequiredJobsVerdict,
-    RunStatus, StartDecision,
+    should_retry, AttemptOutcome, AttemptRequest, AttemptStatus, CancelLevel, CancellationToken,
+    CommandRunner, Diagnostic, ExecutionEvent, ExecutionObserver, ExecutionPlan, JobKey,
+    JobOutcome, JobStatus, ObserverError, OutputLimits, OutputSink, PlannedJob, PreflightRejection,
+    RequiredJobsVerdict, RunStatus, SkipReason, StartDecision, StepOutcome, StepStatus,
 };
+use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -221,19 +222,23 @@ impl LocalRunCoordinator {
             })
             .await;
 
-        let mut schedule = Schedule {
-            plan,
-            statuses: vec![JobStatus::Pending; plan.jobs().len()],
-            outcomes: vec![None; plan.jobs().len()],
-            running: JoinSet::new(),
-            tasks: Vec::new(),
-            cap: self.settings.max_parallel.get(),
-            context: Arc::clone(&context),
-        };
+        let mut schedule =
+            Schedule::new(plan, self.settings.max_parallel.get(), Arc::clone(&context));
         let mut forwarded = false;
         let mut escalated = false;
         loop {
-            schedule.start_ready(run_cancel.is_cancelled()).await;
+            // Forward the caller's cancellation before deciding anything, so
+            // that a token cancelled before `execute` (or while the select
+            // below was handling a finished job) never lets a job start.
+            if !forwarded && cancel.is_cancelled() {
+                forwarded = true;
+                run_cancel.cancel();
+            }
+            if !escalated && cancel.level() == CancelLevel::Immediate {
+                escalated = true;
+                run_cancel.cancel_immediately();
+            }
+            schedule.start_ready().await;
             if schedule.running.is_empty() {
                 break;
             }
@@ -293,7 +298,7 @@ impl LocalRunCoordinator {
                 self.runner
                     .resolve_working_directory(&root, Some(dir))
                     .await
-                    .map_err(|rejection| with_job(rejection, job.name()))?;
+                    .map_err(|rejection| rejection.for_job(job.name()))?;
             }
         }
         Ok(root)
@@ -301,48 +306,114 @@ impl LocalRunCoordinator {
 }
 
 /// The scheduling state of one run.
+///
+/// Each job is decided once, when its last predecessor becomes terminal:
+/// the decision of a ready job cannot change afterwards (all its ancestors
+/// are terminal), except through a cancellation. The work per run is
+/// therefore linear in the number of jobs and edges plus one ancestor scan
+/// per job, however many times a finished job wakes the loop.
 struct Schedule<'p> {
     plan: &'p ExecutionPlan,
     statuses: Vec<JobStatus>,
     outcomes: Vec<Option<JobOutcome>>,
+    /// Per job, how many predecessors are not terminal yet.
+    waiting_on: Vec<usize>,
+    /// Per job, its direct successors.
+    successors: Vec<Vec<JobKey>>,
+    /// Per job, its index in the plan's topological order.
+    position: Vec<usize>,
+    /// Jobs whose predecessors are all terminal and that are not decided
+    /// yet, by topological position.
+    ready: BTreeSet<usize>,
+    /// Jobs decided to run and waiting for a free slot, by topological
+    /// position.
+    queued: BTreeSet<usize>,
     running: JoinSet<JobOutcome>,
     tasks: Vec<(TaskId, JobKey)>,
     cap: usize,
     context: Arc<JobContext>,
 }
 
-impl Schedule<'_> {
-    /// Start or skip every ready job, in topological order, while slots
-    /// remain. A skip can make further jobs ready, so repeat until nothing
-    /// changes.
-    async fn start_ready(&mut self, cancelled: bool) {
+impl<'p> Schedule<'p> {
+    fn new(plan: &'p ExecutionPlan, cap: usize, context: Arc<JobContext>) -> Self {
+        let count = plan.jobs().len();
+        let mut successors = vec![Vec::new(); count];
+        let mut waiting_on = vec![0; count];
+        for job in plan.jobs() {
+            waiting_on[job.key().0] = job.predecessors().len();
+            for predecessor in job.predecessors() {
+                successors[predecessor.0].push(job.key());
+            }
+        }
+        let mut position = vec![0; count];
+        for (index, key) in plan.order().iter().enumerate() {
+            position[key.0] = index;
+        }
+        let ready = plan
+            .jobs()
+            .iter()
+            .filter(|job| job.predecessors().is_empty())
+            .map(|job| position[job.key().0])
+            .collect();
+        Self {
+            plan,
+            statuses: vec![JobStatus::Pending; count],
+            outcomes: vec![None; count],
+            waiting_on,
+            successors,
+            position,
+            ready,
+            queued: BTreeSet::new(),
+            running: JoinSet::new(),
+            tasks: Vec::new(),
+            cap,
+            context,
+        }
+    }
+
+    /// Decide every ready job (a skip can make further jobs ready), then
+    /// start queued jobs in topological order while slots remain. After a
+    /// cancellation, queued jobs are skipped with `run_cancelled` instead.
+    ///
+    /// The run's token is read before every decision, so an observer failure
+    /// while recording a skip stops the starts that follow it in the same
+    /// pass.
+    async fn start_ready(&mut self) {
         let plan = self.plan;
         loop {
-            let mut changed = false;
-            for &key in plan.order() {
-                let job = plan.job(key);
-                if self.statuses[key.0] != JobStatus::Pending || !is_ready(job, &self.statuses) {
-                    continue;
-                }
+            let cancelled = self.context.cancel.is_cancelled();
+            if let Some(position) = self.ready.pop_first() {
+                let job = plan.job(plan.order()[position]);
                 match decide_start(job, &self.statuses, cancelled) {
                     StartDecision::Skip(reason) => {
                         self.record(JobOutcome::skipped(job, reason)).await;
-                        changed = true;
                     }
-                    StartDecision::Run if self.running.len() < self.cap => {
-                        self.statuses[key.0] = JobStatus::Running;
-                        let handle = self
-                            .running
-                            .spawn(run_job(job.clone(), Arc::clone(&self.context)));
-                        self.tasks.push((handle.id(), key));
-                        changed = true;
+                    StartDecision::Run => {
+                        self.queued.insert(position);
                     }
-                    StartDecision::Run => {}
                 }
-            }
-            if !changed {
+            } else if cancelled {
+                let Some(position) = self.queued.pop_first() else {
+                    break;
+                };
+                let job = plan.job(plan.order()[position]);
+                self.record(JobOutcome::skipped(job, SkipReason::RunCancelled))
+                    .await;
+            } else {
                 break;
             }
+        }
+        // The loop above only ends uncancelled, or with nothing queued.
+        while self.running.len() < self.cap && !self.context.cancel.is_cancelled() {
+            let Some(position) = self.queued.pop_first() else {
+                break;
+            };
+            let key = plan.order()[position];
+            self.statuses[key.0] = JobStatus::Running;
+            let handle = self
+                .running
+                .spawn(run_job(plan.job(key).clone(), Arc::clone(&self.context)));
+            self.tasks.push((handle.id(), key));
         }
     }
 
@@ -361,9 +432,17 @@ impl Schedule<'_> {
         self.record(outcome).await;
     }
 
+    /// Record a terminal job and make the successors it was the last
+    /// non-terminal predecessor of ready.
     async fn record(&mut self, outcome: JobOutcome) {
         let key = outcome.key;
         self.statuses[key.0] = outcome.status;
+        for successor in &self.successors[key.0] {
+            self.waiting_on[successor.0] -= 1;
+            if self.waiting_on[successor.0] == 0 {
+                self.ready.insert(self.position[successor.0]);
+            }
+        }
         self.context
             .emitter
             .emit(ExecutionEvent::JobFinished {
@@ -384,31 +463,16 @@ impl Schedule<'_> {
                 // predecessors are terminal is always started or skipped.
                 // Guard anyway rather than panic.
                 outcome.unwrap_or_else(|| {
-                    let job = plan.job(JobKey(k));
-                    let mut outcome = JobOutcome::from_attempts(
-                        job,
+                    JobOutcome::errored(
+                        plan.job(JobKey(k)),
                         Vec::new(),
-                        SystemTime::now(),
+                        "the scheduler never reached this job",
+                        None,
                         Duration::ZERO,
-                    );
-                    outcome.started_at = None;
-                    outcome.error = Some("the scheduler never reached this job".into());
-                    outcome
+                    )
                 })
             })
             .collect()
-    }
-}
-
-fn with_job(rejection: PreflightRejection, job: &str) -> PreflightRejection {
-    match rejection {
-        PreflightRejection::WorkingDirectoryOutsideWorkspace { path, .. } => {
-            PreflightRejection::WorkingDirectoryOutsideWorkspace {
-                job: job.to_string(),
-                path,
-            }
-        }
-        other => other,
     }
 }
 
@@ -421,10 +485,30 @@ fn take_key(tasks: &mut Vec<(TaskId, JobKey)>, id: TaskId) -> JobKey {
 }
 
 fn panicked(job: &PlannedJob, error: &tokio::task::JoinError) -> JobOutcome {
-    let mut outcome = JobOutcome::from_attempts(job, Vec::new(), SystemTime::now(), Duration::ZERO);
-    outcome.status = JobStatus::Error;
-    outcome.error = Some(format!("job task failed: {error}"));
-    outcome
+    JobOutcome::errored(
+        job,
+        Vec::new(),
+        format!("job task failed: {error}"),
+        Some(SystemTime::now()),
+        Duration::ZERO,
+    )
+}
+
+/// An attempt the attempt service refused before spawning anything.
+fn refused_attempt(job: &PlannedJob, attempt: u32) -> AttemptOutcome {
+    AttemptOutcome {
+        job: job.name().to_string(),
+        attempt,
+        status: AttemptStatus::Error,
+        steps: job
+            .commands()
+            .iter()
+            .enumerate()
+            .map(|(index, command)| StepOutcome::not_started(index, command, StepStatus::NotRun))
+            .collect(),
+        started_at: SystemTime::now(),
+        duration: Duration::ZERO,
+    }
 }
 
 /// Run every attempt of one job.
@@ -478,13 +562,25 @@ async fn run_job(job: PlannedJob, context: Arc<JobContext>) -> JobOutcome {
             Err(rejection) => {
                 // The plan and the run-level checks passed, so this is a
                 // change on disk since (for example a working directory
-                // replaced by a link). Nothing was spawned for the attempt.
-                let mut outcome =
-                    JobOutcome::from_attempts(&job, attempts, started_at, start.elapsed());
-                outcome.status = JobStatus::Error;
-                outcome.flaky = false;
-                outcome.error = Some(rejection.to_string());
-                return outcome;
+                // replaced by a link). Nothing was spawned for the attempt;
+                // it still finishes (as `error`, every step `not_run`), so
+                // every `AttemptStarted` has its `AttemptFinished`.
+                let refused = refused_attempt(&job, attempt);
+                context
+                    .emitter
+                    .emit(ExecutionEvent::AttemptFinished {
+                        key: job.key(),
+                        outcome: refused.clone(),
+                    })
+                    .await;
+                attempts.push(refused);
+                return JobOutcome::errored(
+                    &job,
+                    attempts,
+                    rejection.to_string(),
+                    Some(started_at),
+                    start.elapsed(),
+                );
             }
         };
         context
@@ -520,13 +616,16 @@ mod tests {
 
     /// A runner that interprets commands without spawning anything:
     /// `ok`, `fail`, `spawn`, `timeout`, `flaky:<n>` (fails the first n
-    /// calls), `wait` (sleeps until cancelled).
+    /// calls), `wait` (sleeps until cancelled). The working directory
+    /// `link-out` is always rejected; `swapped` passes the first check only
+    /// (a directory replaced by a link after the run-level checks).
     #[derive(Default)]
     struct FakeRunner {
         calls: Mutex<Vec<String>>,
         counters: Mutex<HashMap<String, usize>>,
         active: AtomicUsize,
         peak: AtomicUsize,
+        swapped_checks: AtomicUsize,
     }
 
     #[async_trait]
@@ -542,10 +641,12 @@ mod tests {
             root: &Path,
             relative: Option<&str>,
         ) -> Result<PathBuf, PreflightRejection> {
-            if relative == Some("link-out") {
+            let swapped = relative == Some("swapped")
+                && self.swapped_checks.fetch_add(1, Ordering::SeqCst) > 0;
+            if relative == Some("link-out") || swapped {
                 return Err(PreflightRejection::WorkingDirectoryOutsideWorkspace {
                     job: String::new(),
-                    path: "link-out".into(),
+                    path: relative.unwrap_or_default().into(),
                 });
             }
             Ok(root.join(relative.unwrap_or("")))
@@ -812,5 +913,102 @@ mod tests {
             (JobStatus::Skipped, Some(SkipReason::RunCancelled))
         );
         assert_eq!(*runner.calls.lock().unwrap(), ["a#1"]);
+    }
+
+    #[tokio::test]
+    async fn a_run_cancelled_before_it_starts_spawns_nothing() {
+        let runner = Arc::new(FakeRunner::default());
+        let p = plan(vec![
+            parallel("one", vec![job("a", "ok"), job("b", "ok")]),
+            Stage::new(
+                "two".into(),
+                vec![with_status(job("cleanup", "ok"), "always")],
+            ),
+        ]);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let (report, observer) = execute(runner.clone(), &p, 4, &cancel).await;
+        assert!(runner.calls.lock().unwrap().is_empty(), "nothing spawned");
+        for name in ["a", "b", "cleanup"] {
+            assert_eq!(
+                status_of(&report, name),
+                (JobStatus::Skipped, Some(SkipReason::RunCancelled)),
+                "{name}"
+            );
+        }
+        assert_eq!(report.status, RunStatus::Cancelled);
+        assert!(!observer
+            .events()
+            .iter()
+            .any(|e| matches!(e, ExecutionEvent::JobStarted { .. })));
+    }
+
+    #[tokio::test]
+    async fn jobs_waiting_for_a_slot_are_skipped_when_the_run_is_cancelled() {
+        let runner = Arc::new(FakeRunner::default());
+        let p = plan(vec![parallel(
+            "wide",
+            vec![
+                job("first", "wait"),
+                job("second", "ok"),
+                job("third", "ok"),
+            ],
+        )]);
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            trigger.cancel();
+        });
+        let (report, _) = execute(runner.clone(), &p, 1, &cancel).await;
+        assert_eq!(status_of(&report, "first").0, JobStatus::Cancelled);
+        for name in ["second", "third"] {
+            assert_eq!(
+                status_of(&report, name),
+                (JobStatus::Skipped, Some(SkipReason::RunCancelled)),
+                "{name}"
+            );
+        }
+        assert_eq!(*runner.calls.lock().unwrap(), ["first#1"]);
+    }
+
+    #[tokio::test]
+    async fn an_attempt_refused_at_spawn_time_still_finishes_in_the_event_stream() {
+        let runner = Arc::new(FakeRunner::default());
+        let mut swapped = job("swapped", "ok");
+        swapped.working_directory = Some("swapped".into());
+        swapped.retry = Some(2);
+        let (report, observer) = execute(
+            runner.clone(),
+            &plan(vec![Stage::new("s".into(), vec![swapped])]),
+            1,
+            &CancellationToken::new(),
+        )
+        .await;
+        let outcome = report.job("swapped").unwrap();
+        assert_eq!(outcome.status, JobStatus::Error);
+        assert!(outcome.error.as_deref().unwrap().contains("swapped"));
+        assert_eq!(outcome.attempts.len(), 1, "a refusal is not retried");
+        assert_eq!(outcome.attempts[0].status, AttemptStatus::Error);
+        assert_eq!(outcome.attempts[0].steps[0].status, StepStatus::NotRun);
+        assert!(runner.calls.lock().unwrap().is_empty(), "nothing spawned");
+        let attempt_events: Vec<_> = observer
+            .events()
+            .into_iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    ExecutionEvent::AttemptStarted { .. } | ExecutionEvent::AttemptFinished { .. }
+                )
+            })
+            .collect();
+        assert!(matches!(
+            attempt_events.as_slice(),
+            [
+                ExecutionEvent::AttemptStarted { attempt: 1, .. },
+                ExecutionEvent::AttemptFinished { outcome, .. }
+            ] if outcome.status == AttemptStatus::Error
+        ));
+        assert_eq!(report.status, RunStatus::Failed);
     }
 }
