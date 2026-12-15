@@ -60,6 +60,9 @@ pub fn init() -> Result<()> {
         .with_target(false)
         .with_thread_ids(true)
         .with_thread_names(true)
+        // Logs are diagnostics: keep stdout for command output, so that
+        // `pipeline emit` can be piped or redirected as pure YAML or JSON.
+        .with_writer(std::io::stderr)
         .init();
 
     tracing::info!("Initializing Ferrous CI/CD v{}", VERSION);

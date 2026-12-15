@@ -1,0 +1,30 @@
+# Many environment variables, at pipeline and job level, in no particular
+# order: emitting this twice must give the same bytes.
+version: "1.0"
+
+environment:
+  ZETA: "26"
+  ALPHA: "1"
+  MIKE: "13"
+  CHARLIE: "3"
+  YANKEE: "25"
+  BRAVO: "2"
+  OSCAR: "15"
+  DELTA: "4"
+
+triggers:
+  - type: Manual
+
+stages:
+  - name: build
+    jobs:
+      - name: compile
+        commands:
+          - cargo build
+        environment:
+          RUSTFLAGS: "-D warnings"
+          CARGO_INCREMENTAL: "0"
+          RUST_BACKTRACE: "1"
+          CARGO_TERM_COLOR: always
+          SCCACHE_DIR: /tmp/sccache
+          AWS_REGION: eu-west-1
