@@ -679,15 +679,18 @@ mod tests {
     }
 
     /// Wraps a [`FileRunStore`]; its writers fail to save a terminal
-    /// snapshot `failures` times.
+    /// snapshot `failures` times, and a running one `running_failures`
+    /// times.
     struct FaultyStore {
         inner: FileRunStore,
         failures: Arc<Mutex<usize>>,
+        running_failures: Arc<Mutex<usize>>,
     }
 
     struct FaultyWriter {
         inner: Box<dyn RunWriter>,
         failures: Arc<Mutex<usize>>,
+        running_failures: Arc<Mutex<usize>>,
     }
 
     /// Consume one injected failure, if any are left.
@@ -715,6 +718,12 @@ mod tests {
             if run.status().is_terminal() && take_failure(&self.failures) {
                 return Err(RunStoreError::io("write run.json", "injected disk failure"));
             }
+            if run.status() == RunState::Running && take_failure(&self.running_failures) {
+                return Err(RunStoreError::io(
+                    "write run.json",
+                    "injected mid-run failure",
+                ));
+            }
             self.inner.save(run).await
         }
         async fn write_log(&self, key: LogKey, data: &[u8]) -> Result<(), RunStoreError> {
@@ -738,6 +747,7 @@ mod tests {
             Ok(Box::new(FaultyWriter {
                 inner: self.inner.create(run, events).await?,
                 failures: Arc::clone(&self.failures),
+                running_failures: Arc::clone(&self.running_failures),
             }))
         }
         async fn load(&self, id: RunId) -> Result<StoredRun, RunStoreError> {
@@ -799,9 +809,18 @@ mod tests {
     }
 
     async fn run_with_failures(root: &Path, failures: usize) -> Result<Run, LocalRunError> {
+        run_with_faults(root, failures, 0).await
+    }
+
+    async fn run_with_faults(
+        root: &Path,
+        failures: usize,
+        running_failures: usize,
+    ) -> Result<Run, LocalRunError> {
         let store = Arc::new(FaultyStore {
             inner: FileRunStore::new(root),
             failures: Arc::new(Mutex::new(failures)),
+            running_failures: Arc::new(Mutex::new(running_failures)),
         });
         let active = service(store)
             .begin(Arc::new(ScriptedRunner), start(root, &["ok"]))
@@ -829,6 +848,25 @@ mod tests {
         let last = events.last().unwrap();
         assert_eq!(last.kind, RunEventType::RunFinished);
         assert_eq!(last.data["status"], "error", "the last run.finished wins");
+    }
+
+    #[tokio::test]
+    async fn a_mid_run_write_failure_ends_the_run_error_with_its_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let run = run_with_faults(&root, 0, 1).await.unwrap();
+        assert_eq!(run.status(), RunState::Error);
+        assert!(
+            run.error()
+                .is_some_and(|e| e.contains("injected mid-run failure")),
+            "{:?}",
+            run.error()
+        );
+        let stored = RunQueries::new(Arc::new(FileRunStore::new(&root)))
+            .get("latest")
+            .await
+            .unwrap();
+        assert_eq!(stored, run, "the reason is persisted");
     }
 
     #[tokio::test]

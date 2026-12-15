@@ -1161,7 +1161,14 @@ impl Run {
     /// terminal status that could not be persisted (a failed final write):
     /// `error` takes precedence over every other terminal status.
     pub fn fail(&mut self, reason: impl Into<String>, at: DateTime<Utc>) -> Vec<PendingEvent> {
-        if matches!(self.status, RunState::Error | RunState::Interrupted) {
+        if self.status == RunState::Error {
+            // The coordinator already ended the run `error` (an observer
+            // failure); record why, which it could not know. The snapshot
+            // carries it; no event is appended.
+            self.error.get_or_insert_with(|| reason.into());
+            return Vec::new();
+        }
+        if self.status == RunState::Interrupted {
             return Vec::new();
         }
         let mut events = self.close_open_work(JobStatus::Error, StepRunStatus::Interrupted, at);
@@ -1644,6 +1651,29 @@ mod tests {
         assert_eq!(run.status(), RunState::Error);
         assert_eq!(run.error(), Some("final state write failed"));
         assert!(!run.verdict().unwrap().commit_ready);
+    }
+
+    #[test]
+    fn a_run_the_coordinator_ended_error_records_the_reason() {
+        let plan = plan();
+        let mut run = queued(&plan);
+        run.start(now()).unwrap();
+        let jobs: Vec<_> = plan
+            .jobs()
+            .iter()
+            .map(|j| JobOutcome::skipped(j, SkipReason::ConditionFalse))
+            .collect();
+        for job in &jobs {
+            run.finish_job(job, now()).unwrap();
+        }
+        let verdict = required_jobs_verdict(&plan, &jobs, RunStatus::Error);
+        run.finish(RunStatus::Error, &verdict, Some("sha256:aa".into()), now())
+            .unwrap();
+        assert_eq!(run.error(), None, "the coordinator cannot know why");
+        assert_eq!(run.fail("state write failed", now()), Vec::new());
+        assert_eq!(run.error(), Some("state write failed"));
+        assert_eq!(run.fail("later", now()), Vec::new());
+        assert_eq!(run.error(), Some("state write failed"), "the first wins");
     }
 
     #[test]

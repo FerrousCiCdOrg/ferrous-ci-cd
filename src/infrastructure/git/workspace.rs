@@ -288,7 +288,11 @@ fn add_file(
     } else {
         SourceMode::File
     };
-    builder.add(path, mode, hash_file(full)?);
+    // Deleted since the stat (a build running beside the run): like a file
+    // that was never there.
+    if let Some(content) = hash_file(full)? {
+        builder.add(path, mode, content);
+    }
     Ok(())
 }
 
@@ -303,10 +307,15 @@ fn is_executable(_meta: &fs::Metadata) -> bool {
     false
 }
 
-fn hash_file(path: &Path) -> Result<String, WorkspaceInspectionError> {
+/// The hex SHA-256 of a file's content, `None` when it no longer exists.
+fn hash_file(path: &Path) -> Result<Option<String>, WorkspaceInspectionError> {
     let error =
         |e: std::io::Error| WorkspaceInspectionError(format!("read {}: {e}", path.display()));
-    let mut file = File::open(path).map_err(error)?;
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(error(e)),
+    };
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 64 * 1024];
     loop {
@@ -316,7 +325,7 @@ fn hash_file(path: &Path) -> Result<String, WorkspaceInspectionError> {
         }
         hasher.update(&buffer[..read]);
     }
-    Ok(hex(&hasher.finalize()))
+    Ok(Some(hex(&hasher.finalize())))
 }
 
 // Windows execution is deferred (spec 08, D11); path canonicalization
@@ -324,6 +333,12 @@ fn hash_file(path: &Path) -> Result<String, WorkspaceInspectionError> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_deleted_before_it_is_read_counts_as_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(hash_file(&dir.path().join("gone")).unwrap(), None);
+    }
 
     fn write(root: &Path, path: &str, content: &str) {
         let full = root.join(path);
