@@ -1,7 +1,7 @@
 # Architecture map: the source tree as it is
 
-> **As of 2026-12-16, `origin/main` at `0062ddb`** (merge of PR #134, the local
-> run CLI of #102). This is a snapshot of the code, not a design. The design is
+> **As of 2026-12-16, `origin/main` at `0062ddb`** (merge of PR [#134], the local
+> run CLI of [#102]). This is a snapshot of the code, not a design. The design is
 > in [`spec/01-architecture.md`](../spec/01-architecture.md) and
 > [`spec/08-local-execution.md`](../spec/08-local-execution.md). When the code
 > moves on, re-check the claims below with the commands in
@@ -21,6 +21,10 @@ The short version:
   local execution model (`execution`, `pipeline_dsl`).
 - The dependency rules mostly hold. The exceptions are listed in
   [Dependency-direction check](#3-dependency-direction-check).
+- New here? Use the "Read this to learn" column of
+  [section 1](#1-source-tree-map) to pick a file, and
+  [section 2](#2-implementation-status) to see what works and which Issue
+  owns what is missing.
 
 Contents:
 
@@ -41,7 +45,7 @@ first.
 | Path | Holds | Read this to learn |
 |---|---|---|
 | `src/main.rs` (432 lines) | The `ferrous-ci-cd` binary: the clap command tree, dispatch of local commands before the config is loaded, `run_server`, `run_migrations`, and the TODO handlers of `agent` / `project` / `build` | Which subcommands exist and where each one goes |
-| `src/lib.rs` | Crate root: the six modules, the crate-wide lint policy, `init()` (tracing to stderr), `VERSION` | Lint policy (#118) and module list |
+| `src/lib.rs` | Crate root: the six modules, the crate-wide lint policy, `init()` (tracing to stderr), `VERSION` | Lint policy ([#118]) and module list |
 | `src/config.rs` (689 lines) | `Config` and its sections (`ServerConfig`, `DatabaseConfig`, `StorageConfig`, `SecurityConfig`, `GitConfig`, `AgentConfig`, notification and monitoring), loading from file and environment, `validate()` | Server configuration; see [`spec/04-configuration.md`](../spec/04-configuration.md). Local commands never read it |
 | `src/error.rs` (424 lines) | The crate-wide `Error` enum, `Result`, `ErrorResponse` (HTTP status mapping), `From` conversions for `anyhow`, `git2`, `serde_json`, `serde_yaml` | Error kinds shared by every layer |
 
@@ -57,24 +61,24 @@ first.
 | `domain/services/` | `PipelineService`, `BuildService`, `AgentService`: load through a repository, call the entity, save, publish the entity's events | The server-side domain operations |
 | `domain/events.rs` | `DomainEvent` (14 variants), `EventPublisher` and `EventHandler` traits, `InMemoryEventPublisher` | Server domain events; see [section 5](#5-domain-events) |
 | `domain/execution/` | The local execution model of spec 08 | Start with `execution/mod.rs`; it maps each file to its Issue |
-| `execution/plan.rs` | `ExecutionPlan::build` (validated DAG, stage barriers, `needs`, topological order), `PlanOptions` | How a definition becomes a runnable plan (#99) |
-| `execution/scheduling.rs` | Condition, skip, retry, run-status and required-jobs verdict rules | Why a job ran, was skipped or blocked (#99) |
-| `execution/attempt.rs`, `preflight.rs`, `step.rs`, `output.rs`, `cancel.rs` | `run_attempt` (steps of one attempt, stop at the first failure), pre-spawn checks, step types, bounded output, cancellation token | How one job attempt runs (#98) |
-| `execution/run.rs` | The `Run` aggregate (Run > Job > Attempt > Step), its `RunEventType` events, `RunId`, owner record | Run state and the `ferrous.run-result/v1` document (#100) |
-| `execution/store.rs`, `identity.rs`, `redaction.rs`, `diagnostic.rs`, `observer.rs` | Store value types (event pages, log slices, errors), source/definition/engine identity, secret redaction, plan diagnostics, observer events | Run storage contract, identity and redaction (#100) |
+| `execution/plan.rs` | `ExecutionPlan::build` (validated DAG, stage barriers, `needs`, topological order), `PlanOptions` | How a definition becomes a runnable plan ([#99]) |
+| `execution/scheduling.rs` | Condition, skip, retry, run-status and required-jobs verdict rules | Why a job ran, was skipped or blocked ([#99]) |
+| `execution/attempt.rs`, `preflight.rs`, `step.rs`, `output.rs`, `cancel.rs` | `run_attempt` (steps of one attempt, stop at the first failure), pre-spawn checks, step types, bounded output, cancellation token | How one job attempt runs ([#98]) |
+| `execution/run.rs` | The `Run` aggregate (Run > Job > Attempt > Step), its `RunEventType` events, `RunId`, owner record | Run state and the `ferrous.run-result/v1` document ([#100]) |
+| `execution/store.rs`, `identity.rs`, `redaction.rs`, `diagnostic.rs`, `observer.rs` | Store value types (event pages, log slices, errors), source/definition/engine identity, secret redaction, plan diagnostics, observer events | Run storage contract, identity and redaction ([#100]) |
 | `execution/ports.rs` | Port traits: `CommandRunner`, `ExecutionObserver`, `RunRepository`, `RunWriter`, `WorkspaceInspector` | What infrastructure must implement for local runs |
 
 ### `src/application/` — use cases and composition roots
 
 | Path | Holds | Read this to learn |
 |---|---|---|
-| `application/mod.rs` | `Application` — the server composition root: builds the three domain services over **in-memory** repositories and an `InMemoryEventPublisher` | How the server is wired today (placeholder, #49) |
+| `application/mod.rs` | `Application` — the server composition root: builds the three domain services over **in-memory** repositories and an `InMemoryEventPublisher` | How the server is wired today (placeholder, [#49]) |
 | `application/local.rs` (502 lines) | `LocalApplication` — the local composition root: `open`, `load_definition`, `read_definition`, `prepare`, `begin`, `queries`; re-exports the domain execution types clients render | The entry point every local client calls |
-| `use_cases/local_run.rs` (1014 lines) | `LocalRunCoordinator`: runs a plan under a concurrency cap, retries, skips, reports to an observer | The scheduler loop (#99) |
-| `use_cases/run_state.rs` (963 lines) | `RunStateService::begin`, `ActiveRun::execute`, `RunQueries` (get, list, events, log, cancel), recovery of interrupted runs, `LocalRunError` | Starting, recording and inspecting a run (#100) |
-| `use_cases/run_recorder.rs` (546 lines) | `RunRecorder` (observer and output sink that writes to a `RunWriter`), `RedactingWriter`, `RedactingSink` | Where events and logs are persisted and redacted (#100) |
-| `use_cases/migration.rs` | Schema migration use case over `infrastructure::database` | `migrate` and the auto-migrate step (#47) |
-| `use_cases/build.rs`, `pipeline.rs`, `project.rs`, `agent.rs` | One `// TODO` line each | Nothing yet (#51, #50, #52, #53) |
+| `use_cases/local_run.rs` (1014 lines) | `LocalRunCoordinator`: runs a plan under a concurrency cap, retries, skips, reports to an observer | The scheduler loop ([#99]) |
+| `use_cases/run_state.rs` (963 lines) | `RunStateService::begin`, `ActiveRun::execute`, `RunQueries` (get, list, events, log, cancel), recovery of interrupted runs, `LocalRunError` | Starting, recording and inspecting a run ([#100]) |
+| `use_cases/run_recorder.rs` (546 lines) | `RunRecorder` (observer and output sink that writes to a `RunWriter`), `RedactingWriter`, `RedactingSink` | Where events and logs are persisted and redacted ([#100]) |
+| `use_cases/migration.rs` | Schema migration use case over `infrastructure::database` | `migrate` and the auto-migrate step ([#47]) |
+| `use_cases/build.rs`, `pipeline.rs`, `project.rs`, `agent.rs` | One `// TODO` line each | Nothing yet ([#51], [#50], [#52], [#53]) |
 | `dto/run.rs` (434 lines) | Versioned local documents (`ferrous.error/v1`, `ferrous.validation/v1`, run list, event page, log slice, cancel) and `ErrorCode` / `LocalError` | The JSON the CLI prints |
 | `dto/build.rs`, `pipeline.rs`, `project.rs`, `agent.rs`, `user.rs` | Plain serde structs (`BuildDto`, ...) | Defined but not used anywhere yet |
 
@@ -82,31 +86,32 @@ first.
 
 | Path | Holds | Read this to learn |
 |---|---|---|
-| `infrastructure/database/` | `pool.rs` (`connect`, `DatabasePool` for Postgres or SQLite, `redact_url`), `migrations.rs` (embedded migrators, `run_migrations`) | Database connection and schema (#47) |
+| `infrastructure/database/` | `pool.rs` (`connect`, `DatabasePool` for Postgres or SQLite, `redact_url`), `migrations.rs` (embedded migrators, `run_migrations`) | Database connection and schema ([#47]) |
 | `infrastructure/repositories/in_memory.rs` | `InMemoryPipelineRepository`, `InMemoryBuildRepository`, `InMemoryAgentRepository` | The only repository implementations (no project or user one) |
-| `infrastructure/repositories/postgres.rs` | One `// TODO` line | Nothing yet (#48) |
-| `infrastructure/storage/run_store.rs`, `run_logs.rs` | `FileRunStore` / `FileRunWriter` under `<workspace>/.ferrous/state/` (implements `RunRepository`, `RunWriter`), bounded log files | Local run persistence (#100) |
-| `infrastructure/process/host_runner.rs` | `HostProcessRunner` (implements `CommandRunner`): `/bin/sh -c`, process groups, timeout, cancellation | How a step is spawned (#98) |
-| `infrastructure/git/workspace.rs` | `FsWorkspaceInspector` (implements `WorkspaceInspector`): workspace root, branch, source identity and digest | Source identity of a local run (#100) |
-| `infrastructure/git/mod.rs` | The module plus a `// TODO: Implement Git operations using git2` | Clone/fetch is not there (#57) |
-| `infrastructure/pipeline_source/mod.rs` | YAML / TOML / JSON text to `PipelineConfig` and back (`from_str`, `from_path`, `to_string`) | Text front-ends of the IR (#83) |
+| `infrastructure/repositories/postgres.rs` | One `// TODO` line | Nothing yet ([#48]) |
+| `infrastructure/storage/run_store.rs`, `run_logs.rs` | `FileRunStore` / `FileRunWriter` under `<workspace>/.ferrous/state/` (implements `RunRepository`, `RunWriter`), bounded log files | Local run persistence ([#100]) |
+| `infrastructure/process/host_runner.rs` | `HostProcessRunner` (implements `CommandRunner`): `/bin/sh -c`, process groups, timeout, cancellation | How a step is spawned ([#98]) |
+| `infrastructure/git/workspace.rs` | `FsWorkspaceInspector` (implements `WorkspaceInspector`): workspace root, branch, source identity and digest | Source identity of a local run ([#100]) |
+| `infrastructure/git/mod.rs` | The module plus a `// TODO: Implement Git operations using git2` | Clone/fetch is not there ([#57]) |
+| `infrastructure/pipeline_source/mod.rs` | YAML / TOML / JSON text to `PipelineConfig` and back (`from_str`, `from_path`, `to_string`) | Text front-ends of the IR ([#83]) |
 
 ### `src/presentation/` — entry points
 
 | Path | Holds | Read this to learn |
 |---|---|---|
-| `presentation/cli/local.rs` (1094 lines) | `run`, `runs list`, `show`, `events`, `logs`, `cancel`, `pipeline validate --format json`; output formats, exit codes, interrupt handling | The local CLI (#102); exit codes of spec 08 |
+| `presentation/cli/local.rs` (1094 lines) | `run`, `runs list`, `show`, `events`, `logs`, `cancel`, `pipeline validate --format json`; output formats, exit codes, interrupt handling | The local CLI ([#102]); exit codes of spec 08 |
 | `presentation/cli/mod.rs` | `migrate` and `auto_migrate` handlers | The database subcommand |
-| `presentation/api/mod.rs` | `create_server`: an axum router with only `GET /health`; the `Application` argument is unused | The REST API (#54) |
+| `presentation/api/mod.rs` | `create_server`: an axum router with only `GET /health`; the `Application` argument is unused | The REST API ([#54]) |
 
 ### Tests
 
 Integration tests sit in `tests/` (see [`tests/README.md`](../tests/README.md)).
 For the local engine: `host_runner_tests.rs`, `scheduler_tests.rs`,
-`run_state_tests.rs`, `run_cli_tests.rs`, `pipeline_cli_tests.rs`. For the server
+`run_state_tests.rs`, `run_cli_tests.rs`, `pipeline_cli_tests.rs`. For the
+pipeline IR and its text front-ends: `pipeline_frontend_tests.rs`. For the server
 domain model: `build_tests.rs`, `agent_tests.rs`, `pipeline_tests.rs`,
-`event_tests.rs`, and `tests/common` / `tests/e2e`, which build the domain
-services over the in-memory repositories directly.
+`event_tests.rs`, `integration_test.rs`, and `tests/common` / `tests/e2e`, which
+build the domain services over the in-memory repositories directly.
 
 ## 2. Implementation status
 
@@ -117,28 +122,28 @@ code that does nothing. **Not started** = no file yet.
 | Area | Status | Notes | Owning Issue(s) |
 |---|---|---|---|
 | Domain: entities, value objects, services, repository traits, events | Implemented | Tested through `tests/` with in-memory repositories; not reachable from any entry point yet | — |
-| Domain: pipeline IR, Rust DSL | Implemented | | #83 (closed) |
-| Domain: execution (plan, scheduling, attempt, run aggregate, ports, redaction) | Implemented | Policy types are not there | #97–#100 (closed); policy #101 |
-| Application: local run (`local.rs`, `local_run.rs`, `run_state.rs`, `run_recorder.rs`, `dto/run.rs`) | Implemented | Rerun and the commit-readiness verdict are not there | #99, #100, #102 (closed); #103, #104; follow-ups #135 |
-| Application: migration use case | Implemented | | #47 (closed) |
-| Application: `Application` (server wiring) | Partial | Always uses in-memory repositories; no database pool; nothing calls its services | #49 |
-| Application: build / pipeline / project / agent use cases | Stub | One `// TODO` line each | #51, #50, #52, #53 |
-| Application: server DTOs (`dto/build.rs` etc.) | Partial | Structs defined, never used | #50–#53 |
-| Infrastructure: database pool and migrations | Implemented | | #47 (closed); follow-ups #121 |
+| Domain: pipeline IR, Rust DSL | Implemented | | [#83] (closed) |
+| Domain: execution (plan, scheduling, attempt, run aggregate, ports, redaction) | Implemented | Policy types are not there | [#97]–[#100] (closed); policy [#101] |
+| Application: local run (`local.rs`, `local_run.rs`, `run_state.rs`, `run_recorder.rs`, `dto/run.rs`) | Implemented | Rerun and the commit-readiness verdict are not there | [#99], [#100], [#102] (closed); [#103], [#104]; follow-ups [#135] |
+| Application: migration use case | Implemented | | [#47] (closed) |
+| Application: `Application` (server wiring) | Partial | Always uses in-memory repositories; no database pool; nothing calls its services | [#49] |
+| Application: build / pipeline / project / agent use cases | Stub | One `// TODO` line each | [#51], [#50], [#52], [#53] |
+| Application: server DTOs (`dto/build.rs` etc.) | Partial | Structs defined, never used | [#50]–[#53] |
+| Infrastructure: database pool and migrations | Implemented | | [#47] (closed); follow-ups [#121] |
 | Infrastructure: in-memory repositories | Partial | Pipeline, build and agent only; none for `ProjectRepository` or `UserRepository` | — (no Issue found) |
-| Infrastructure: Postgres repositories | Stub | `postgres.rs` is one `// TODO` | #48; e2e on Postgres #62 |
-| Infrastructure: host runner, file run store, workspace inspector | Implemented | Unix only (Windows deferred) | #98, #100 (closed) |
-| Infrastructure: Git clone/fetch/checkout | Stub | `git/mod.rs` TODO; only the local inspector exists | #57 |
-| Infrastructure: artifact storage | Not started | `storage/` holds only the run store | #58 |
-| Infrastructure: pipeline text front-ends | Implemented | | #83 (closed) |
-| Presentation: local CLI (`run`, `runs ...`, `pipeline validate`, `pipeline emit`) | Implemented | `emit` is handled in `main.rs`, not in `presentation/` | #102 (closed); follow-ups #135 |
-| Presentation: `migrate` subcommand | Implemented | `presentation/cli/mod.rs::migrate`, `--target` supported; #56 is still open | #56 |
-| Presentation: `server` / REST API | Stub | Only `GET /health`; `create_server` ignores the `Application` | #54 |
-| Presentation: `agent`, `project`, `build` subcommands | Stub | `main.rs:374-432` only log a line (9 TODOs) | #55 |
-| Presentation: TUI | Not started | | #59 (prototype), #106 |
-| Presentation: stdio MCP server | Not started | | #105 |
-| Execution policy / trust, local CD | Not started | | #101, #94, #107 |
-| Crate documentation (`#![allow(missing_docs)]` in `lib.rs`) | Partial | | #61 |
+| Infrastructure: Postgres repositories | Stub | `postgres.rs` is one `// TODO` | [#48]; e2e on Postgres [#62] |
+| Infrastructure: host runner, file run store, workspace inspector | Implemented | Unix only (Windows deferred) | [#98], [#100] (closed) |
+| Infrastructure: Git clone/fetch/checkout | Stub | `git/mod.rs` TODO; only the local inspector exists | [#57] |
+| Infrastructure: artifact storage | Not started | `storage/` holds only the run store | [#58] |
+| Infrastructure: pipeline text front-ends | Implemented | | [#83] (closed) |
+| Presentation: local CLI (`run`, `runs ...`, `pipeline validate`, `pipeline emit`) | Implemented | `emit` is handled in `main.rs`, not in `presentation/` | [#102] (closed); follow-ups [#135] |
+| Presentation: `migrate` subcommand | Implemented | `presentation/cli/mod.rs::migrate`, `--target` supported; [#56] is still open | [#56] |
+| Presentation: `server` / REST API | Stub | Only `GET /health`; `create_server` ignores the `Application` | [#54] |
+| Presentation: `agent`, `project`, `build` subcommands | Stub | `main.rs:374-432` only log a line (9 TODOs) | [#55] |
+| Presentation: TUI | Not started | | [#59] (prototype), [#106] |
+| Presentation: stdio MCP server | Not started | | [#105] |
+| Execution policy / trust, local CD | Not started | | [#101], [#94], [#107] |
+| Crate documentation (`#![allow(missing_docs)]` in `lib.rs`) | Partial | | [#61] |
 
 ## 3. Dependency-direction check
 
@@ -156,7 +161,7 @@ Checked with `grep -rn 'crate::' src` (and `ferrous_ci_cd::` in `src/main.rs`).
 
 | Location | Import |
 |---|---|
-| `src/application/mod.rs:86`, `:91`, `:96` | `infrastructure::repositories::in_memory::*` (placeholder wiring, #49) |
+| `src/application/mod.rs:86`, `:91`, `:96` | `infrastructure::repositories::in_memory::*` (placeholder wiring, [#49]) |
 | `src/application/use_cases/migration.rs:17`, `:89` | `infrastructure::database` |
 | `src/application/local.rs:26-29` | `infrastructure::{git, pipeline_source, process, storage}` |
 
@@ -164,10 +169,10 @@ Checked with `grep -rn 'crate::' src` (and `ferrous_ci_cd::` in `src/main.rs`).
 
 | # | Location | What | Covered by |
 |---|---|---|---|
-| V1 | `src/main.rs:7`, `src/main.rs:8`, used at `src/main.rs:296-308` | The binary's CLI code imports `domain::PipelineConfig` and `infrastructure::pipeline_source` directly for `pipeline emit`, skipping the application layer (`pipeline validate` already goes through `LocalApplication`) | Not covered. #55 moves the `agent`/`project`/`build` handlers, not `emit` |
-| V2 | `src/application/use_cases/run_state.rs:621`, `:622` | The unit tests of a use case (`#[cfg(all(test, unix))]`) import `infrastructure::git::FsWorkspaceInspector` and `infrastructure::storage::FileRunStore`. Test-only; the shipped code is clean | Not covered |
-| V3 | `src/application/local.rs:37-41`, used by `src/presentation/cli/local.rs:16-19` | Presentation reaches domain types (`Run`, `RunEventRecord`, `CancellationToken`, ...) through `pub use` re-exports. The import path follows the rule, but the CLI renders the domain `Run` as the `ferrous.run-result/v1` document | Partly: #135, item "The domain `Run` doubles as the `ferrous.run-result/v1` document" |
-| V4 | `src/presentation/cli/mod.rs:15`, `:74`; `src/application/mod.rs:7`; `src/application/use_cases/migration.rs:15`; `src/infrastructure/database/pool.rs:10` | `crate::config` is a top-level module that spec 01 does not place in any layer; presentation, application and infrastructure all import it | Not covered (spec gap, not a code defect) |
+| V1 | `src/main.rs:7`, `src/main.rs:8`, used at `src/main.rs:296-308` | The binary's CLI code imports `domain::PipelineConfig` and `infrastructure::pipeline_source` directly for `pipeline emit`, skipping the application layer (`pipeline validate` already goes through `LocalApplication`) | [#136] ([#55] covers only the `agent`/`project`/`build` handlers) |
+| V2 | `src/application/use_cases/run_state.rs:621`, `:622` | The unit tests of a use case (`#[cfg(all(test, unix))]`) import `infrastructure::git::FsWorkspaceInspector` and `infrastructure::storage::FileRunStore`. Test-only; the shipped code is clean | [#137] |
+| V3 | `src/application/local.rs:37-41`, used by `src/presentation/cli/local.rs:16-19` | Presentation reaches domain types (`Run`, `RunEventRecord`, `CancellationToken`, ...) through `pub use` re-exports. The import path follows the rule, but the CLI renders the domain `Run` as the `ferrous.run-result/v1` document | Partly: [#135], item "The domain `Run` doubles as the `ferrous.run-result/v1` document" |
+| V4 | `src/presentation/cli/mod.rs:15`, `:74`; `src/application/mod.rs:7`; `src/application/use_cases/migration.rs:15`, `:87`; `src/infrastructure/database/pool.rs:10`; `src/main.rs:10` (`Config`) | `crate::config` is a top-level module that spec 01 does not place in any layer; presentation, application and infrastructure all import it | [#138] (spec gap, not a code defect) |
 
 Notes that are not violations:
 
@@ -183,7 +188,7 @@ Notes that are not violations:
   the domain, and none are used.
 - Infrastructure imports only `domain`, `error` and `config`. No module imports
   `presentation` except `src/main.rs`.
-- #97 (closed) required "no domain-to-infrastructure imports"; that holds.
+- [#97] (closed) required "no domain-to-infrastructure imports"; that holds.
 
 ## 4. One request through the layers
 
@@ -210,19 +215,20 @@ Notes that are not violations:
 
 | Step | Layer | Code | State |
 |---|---|---|---|
-| CLI | binary | `src/main.rs:284` → `handle_build_command` (`:410`) | Logs a line; `// TODO` at `:417` (#55) |
-| API | presentation | `src/presentation/api/mod.rs:10` `create_server` | Only `/health`; no build route (#54) |
-| Use case | application | `src/application/use_cases/build.rs` | `// TODO` (#51) |
+| CLI | binary | `src/main.rs:284` → `handle_build_command` (`:410`) | Logs a line; `// TODO` at `:417` ([#55]) |
+| API | presentation | `src/presentation/api/mod.rs:10` `create_server` | Only `/health`; no build route ([#54]) |
+| Use case | application | `src/application/use_cases/build.rs` | `// TODO` ([#51]) |
 | Domain service | domain | `src/domain/services/build.rs:30` `BuildService::create_build`, reachable as `Application::build_service()` (`src/application/mod.rs:74`) | Implemented; no caller in `src/` |
 | Repository trait | domain | `src/domain/repositories/build.rs:39` `BuildRepository` (`save` at `:41`) | Implemented |
-| Repository impl | infrastructure | `src/infrastructure/repositories/in_memory.rs:116` `InMemoryBuildRepository`; `postgres.rs` | In-memory only; Postgres is a stub (#48) |
+| Repository impl | infrastructure | `src/infrastructure/repositories/in_memory.rs:116` `InMemoryBuildRepository`; `postgres.rs` | In-memory only; Postgres is a stub ([#48]) |
 
 ## 5. Domain events
 
 ### Server `DomainEvent`s (`src/domain/events.rs`)
 
 Every variant is recorded by an entity method and returned by the entity's
-`take_events()`. A domain service publishes them through `EventPublisher::publish_batch`.
+`take_events()`. A domain service publishes them through `EventPublisher::publish_batch`
+(the line numbers in the "Published by" column point at that call).
 The only publisher implementation is `InMemoryEventPublisher`, created in
 `Application::new` (`src/application/mod.rs:37`) and stored in a field marked
 `#[allow(dead_code)]`. **No `EventHandler` is implemented anywhere**, so nothing
@@ -231,16 +237,16 @@ consumes these events today except the tests (`tests/event_tests.rs`,
 
 | Event | Recorded by | Published by | Consumed by |
 |---|---|---|---|
-| `BuildCreated` | `Build::new` (`entities/build.rs:134`) | `BuildService::create_build` (`services/build.rs:48`) | none |
-| `BuildStarted` | `Build::start` (`build.rs:190`) | `BuildService::start_build` (`:66`) | none |
-| `BuildCompleted` | `Build::succeed` (`build.rs:210`), `Build::fail` (`build.rs:231`, status `Failed`) | `complete_build` (`:84`), `fail_build` (`:102`) | none |
-| `BuildCancelled` | `Build::cancel` (`build.rs:251`) | `cancel_build` (`:120`) | none |
-| `PipelineCreated` | `Pipeline::new` (`entities/pipeline.rs:72`) | `PipelineService::create_pipeline` (`services/pipeline.rs:49`) | none |
-| `PipelineConfigUpdated` | `Pipeline::update_config` (`pipeline.rs:116`) | `update_config` (`:78`) | none |
-| `PipelineEnabled` / `PipelineDisabled` | `pipeline.rs:132` / `:145` | `enable_pipeline` (`:96`) / `disable_pipeline` (`:114`) | none |
+| `BuildCreated` | `Build::new` (`entities/build.rs:134`) | `BuildService::create_build` (`services/build.rs:49`) | none |
+| `BuildStarted` | `Build::start` (`build.rs:190`) | `BuildService::start_build` (`:67`) | none |
+| `BuildCompleted` | `Build::succeed` (`build.rs:210`), `Build::fail` (`build.rs:231`, status `Failed`) | `complete_build` (`:85`), `fail_build` (`:103`) | none |
+| `BuildCancelled` | `Build::cancel` (`build.rs:251`) | `cancel_build` (`:121`) | none |
+| `PipelineCreated` | `Pipeline::new` (`entities/pipeline.rs:72`) | `PipelineService::create_pipeline` (`services/pipeline.rs:50`) | none |
+| `PipelineConfigUpdated` | `Pipeline::update_config` (`pipeline.rs:116`) | `update_config` (`:79`) | none |
+| `PipelineEnabled` / `PipelineDisabled` | `pipeline.rs:132` / `:145` | `enable_pipeline` (`:97`) / `disable_pipeline` (`:115`) | none |
 | `ProjectCreated` | `Project::new` (`entities/project.rs:108`) | **nobody** (no project service or use case) | none |
-| `AgentRegistered` | `entities/agent.rs:120` | `AgentService::register_agent` (`services/agent.rs:49`) | none |
-| `AgentDisconnected` | `agent.rs:172` | `disconnect_agent` (`:82`), `cleanup_dead_agents` (`:133`) | none |
+| `AgentRegistered` | `entities/agent.rs:120` | `AgentService::register_agent` (`services/agent.rs:50`) | none |
+| `AgentDisconnected` | `agent.rs:172` | `disconnect_agent` (`:83`), `cleanup_dead_agents` (`:134`) | none |
 | `UserCreated`, `UserPasswordChanged`, `UserDeactivated` | `entities/user.rs:96`, `:147`, `:182` | **nobody** (no user service or use case) | none |
 
 Compared with [`spec/05-events.md`](../spec/05-events.md):
@@ -268,7 +274,7 @@ These are separate from `DomainEvent`, as spec 05 ("Event Ordering") and spec 08
   `RunWriter::append_events` into `FileRunStore`.
 - **Consumed by** `RunQueries::events` (`run_state.rs:552`), which the CLI uses
   in `runs events` (`cli/local.rs:791`) and to follow a run (`cli/local.rs:553`).
-  The TUI (#106) and MCP (#105) are the planned next consumers.
+  The TUI ([#106]) and MCP ([#105]) are the planned next consumers.
 
 ## 6. Diagram
 
@@ -336,6 +342,7 @@ flowchart TB
   uc_mig -.-> db
   uc_run --> exec
   uc_run -- "V2 tests only" --> store
+  uc_run -- "V2 tests only" --> git
   dto --> exec
   svc --> repo
   svc --> events
@@ -348,6 +355,7 @@ flowchart TB
   src_fe --> model
   cli_mod -- "V4" --> config
   app_root -- "V4" --> config
+  uc_mig -- "V4" --> config
   db -- "V4" --> config
 ```
 
@@ -366,3 +374,40 @@ grep -rn 'TODO' src
 grep -rn 'DomainEvent::[A-Z][A-Za-z]* *{' src/domain/entities
 grep -rn 'publish_batch\|impl EventHandler' src
 ```
+
+<!-- Issue and PR links -->
+[#47]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/47
+[#48]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/48
+[#49]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/49
+[#50]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/50
+[#51]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/51
+[#52]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/52
+[#53]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/53
+[#54]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/54
+[#55]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/55
+[#56]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/56
+[#57]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/57
+[#58]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/58
+[#59]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/59
+[#61]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/61
+[#62]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/62
+[#83]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/83
+[#94]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/94
+[#97]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/97
+[#98]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/98
+[#99]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/99
+[#100]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/100
+[#101]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/101
+[#102]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/102
+[#103]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/103
+[#104]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/104
+[#105]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/105
+[#106]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/106
+[#107]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/107
+[#118]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/118
+[#121]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/121
+[#134]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/pull/134
+[#135]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/135
+[#136]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/136
+[#137]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/137
+[#138]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/138
