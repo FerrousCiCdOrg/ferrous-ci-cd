@@ -4,6 +4,8 @@
 
 Ferrous CI/CD adopts a clean architecture based on Domain-Driven Design (DDD) principles. The system consists of four main layers, each with clear responsibilities.
 
+This document is the design. For how far the source follows it today (module map, implementation status, dependency check), see the dated [Architecture map](../docs/architecture-map.md).
+
 ## Layer Structure
 
 ```
