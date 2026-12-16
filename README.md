@@ -364,6 +364,8 @@ Ferrous CI/CD follows Domain-Driven Design (DDD) principles:
 └─────────────────────────────────────────────────────┘
 ```
 
+For what each module under `src/` holds and how far it is implemented today, see the [Architecture map](docs/architecture-map.md).
+
 ### Core Domain Concepts
 
 - **Pipeline**: The core aggregate representing a CI/CD pipeline
