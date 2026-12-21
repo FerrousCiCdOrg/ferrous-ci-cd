@@ -287,4 +287,32 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event_type(), "pipeline.config_updated");
     }
+
+    #[tokio::test]
+    async fn test_failed_update_publishes_nothing() {
+        let existing = Pipeline::new(ProjectId::new(), "ci".to_string(), create_test_config());
+        let id = existing.id().clone();
+
+        let mut mock_repo = MockPipelineRepo::new();
+        mock_repo
+            .expect_find_by_id()
+            .returning(move |_| Ok(Some(existing.clone())));
+        mock_repo
+            .expect_update()
+            .times(1)
+            .returning(|_| Err(crate::Error::repository("disk full")));
+
+        let event_publisher = Arc::new(InMemoryEventPublisher::new());
+        let service = PipelineService::new(Arc::new(mock_repo), event_publisher.clone());
+
+        let mut config = create_test_config();
+        config.add_trigger(Trigger::push(["main"]));
+        let error = service
+            .update_pipeline(&id, "ci".to_string(), None, config)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, crate::Error::Repository(_)), "{error:?}");
+        assert!(event_publisher.get_events().await.is_empty());
+    }
 }

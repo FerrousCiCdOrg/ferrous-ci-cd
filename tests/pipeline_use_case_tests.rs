@@ -9,7 +9,7 @@ use ferrous_ci_cd::application::dto::pipeline::{
 };
 use ferrous_ci_cd::application::use_cases::pipeline::PipelineUseCases;
 use ferrous_ci_cd::domain::pipeline_definition::PipelineFormat;
-use ferrous_ci_cd::domain::value_objects::{pipeline_id::PipelineId, project_id::ProjectId};
+use ferrous_ci_cd::domain::value_objects::project_id::ProjectId;
 use ferrous_ci_cd::infrastructure::pipeline_source::TextPipelineParser;
 use ferrous_ci_cd::Error;
 use rstest::rstest;
@@ -62,16 +62,16 @@ fn create_request(config: PipelineDefinitionDto) -> CreatePipelineRequest {
 async fn a_pipeline_goes_through_its_whole_life() {
     let fixture = TestFixture::new().await;
     let use_cases = use_cases(&fixture);
-    let project_id = ProjectId::new();
+    let project_id = ProjectId::new().to_string();
 
     let created = use_cases
         .create(
-            project_id.clone(),
+            &project_id,
             create_request(text(PipelineFormat::Yaml, YAML)),
         )
         .await
         .unwrap();
-    let id = PipelineId::parse(&created.pipeline.id).unwrap();
+    let id = created.pipeline.id.clone();
     assert_eq!(use_cases.get(&id).await.unwrap(), created);
 
     // The TOML definition lowers to the same configuration.
@@ -93,7 +93,7 @@ async fn a_pipeline_goes_through_its_whole_life() {
     let list = use_cases.list(&project_id).await.unwrap();
     assert_eq!(list.pipelines, [updated.pipeline]);
     assert!(use_cases
-        .list(&ProjectId::new())
+        .list(&ProjectId::new().to_string())
         .await
         .unwrap()
         .pipelines
@@ -141,7 +141,10 @@ async fn invalid_definitions_are_rejected_and_nothing_is_saved(
     let use_cases = use_cases(&fixture);
 
     let error = use_cases
-        .create(ProjectId::new(), create_request(text(format, definition)))
+        .create(
+            &ProjectId::new().to_string(),
+            create_request(text(format, definition)),
+        )
         .await
         .unwrap_err();
     assert!(matches!(error, Error::Validation(_)), "{error:?}");
@@ -150,12 +153,12 @@ async fn invalid_definitions_are_rejected_and_nothing_is_saved(
 
     let existing = use_cases
         .create(
-            ProjectId::new(),
+            &ProjectId::new().to_string(),
             create_request(text(PipelineFormat::Yaml, YAML)),
         )
         .await
         .unwrap();
-    let id = PipelineId::parse(&existing.pipeline.id).unwrap();
+    let id = existing.pipeline.id.clone();
     let error = use_cases
         .update(
             &id,
@@ -205,7 +208,10 @@ async fn the_api_request_bodies_are_accepted() {
     let use_cases = use_cases(&fixture);
 
     let inline: CreatePipelineRequest = serde_json::from_str(SPEC_BODY).unwrap();
-    let created = use_cases.create(ProjectId::new(), inline).await.unwrap();
+    let created = use_cases
+        .create(&ProjectId::new().to_string(), inline)
+        .await
+        .unwrap();
     let response = serde_json::to_value(&created).unwrap();
     assert_eq!(response["name"], "CI Pipeline");
     assert_eq!(response["description"], "Continuous Integration Pipeline");
@@ -220,7 +226,10 @@ async fn the_api_request_bodies_are_accepted() {
         "config": { "format": "yaml", "text": YAML },
     }))
     .unwrap();
-    use_cases.create(ProjectId::new(), as_text).await.unwrap();
+    use_cases
+        .create(&ProjectId::new().to_string(), as_text)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -237,7 +246,7 @@ async fn an_inline_definition_is_validated_like_text() {
     ] {
         let error = use_cases
             .create(
-                ProjectId::new(),
+                &ProjectId::new().to_string(),
                 create_request(PipelineDefinitionDto::Inline(config)),
             )
             .await
@@ -245,5 +254,27 @@ async fn an_inline_definition_is_validated_like_text() {
         assert!(matches!(error, Error::Validation(_)), "{error:?}");
         assert!(error.to_string().contains(expected), "{error}");
     }
+    assert!(fixture.pipeline_repo.find_all().await.unwrap().is_empty());
+}
+
+#[rstest]
+#[case::unsupported_format(serde_json::json!({ "format": "xml", "text": YAML }))]
+#[case::missing_format(serde_json::json!({ "text": YAML }))]
+#[case::text_mixed_with_inline_fields(
+    serde_json::json!({ "format": "yaml", "text": YAML, "stages": [] })
+)]
+#[tokio::test]
+async fn a_malformed_text_definition_is_rejected_as_such(#[case] config: serde_json::Value) {
+    let fixture = TestFixture::new().await;
+    let request: CreatePipelineRequest =
+        serde_json::from_value(serde_json::json!({ "name": "ci", "config": config })).unwrap();
+
+    let error = use_cases(&fixture)
+        .create(&ProjectId::new().to_string(), request)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, Error::Validation(_)), "{error:?}");
+    assert!(error.to_string().contains("yaml, toml or json"), "{error}");
     assert!(fixture.pipeline_repo.find_all().await.unwrap().is_empty());
 }

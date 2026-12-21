@@ -247,7 +247,7 @@ impl Pipeline {
             return Err(crate::Error::validation("Pipeline name cannot be empty"));
         }
 
-        if name.len() > 255 {
+        if name.chars().count() > 255 {
             return Err(crate::Error::validation("Pipeline name is too long"));
         }
 
@@ -376,6 +376,14 @@ mod tests {
         assert!(pipeline.update_details(String::new(), None).is_err());
         assert_eq!(pipeline.name(), "renamed");
         assert_eq!(pipeline.description(), Some("About"));
+    }
+
+    #[test]
+    fn test_name_limit_counts_characters() {
+        let mut pipeline = create_test_pipeline();
+
+        assert!(pipeline.update_details("あ".repeat(255), None).is_ok());
+        assert!(pipeline.update_details("あ".repeat(256), None).is_err());
     }
 
     #[test]
