@@ -92,12 +92,14 @@ async fn a_pipeline_goes_through_its_whole_life() {
 
     let list = use_cases.list(&project_id).await.unwrap();
     assert_eq!(list.pipelines, [updated.pipeline]);
-    assert!(use_cases
-        .list(&ProjectId::new().to_string())
-        .await
-        .unwrap()
-        .pipelines
-        .is_empty());
+    assert_eq!(
+        use_cases
+            .list(&ProjectId::new().to_string())
+            .await
+            .unwrap()
+            .pipelines,
+        []
+    );
 
     use_cases.delete(&id).await.unwrap();
     assert!(matches!(use_cases.get(&id).await, Err(Error::NotFound(_))));
@@ -149,7 +151,7 @@ async fn invalid_definitions_are_rejected_and_nothing_is_saved(
         .unwrap_err();
     assert!(matches!(error, Error::Validation(_)), "{error:?}");
     assert!(error.to_string().contains(expected), "{error}");
-    assert!(fixture.pipeline_repo.find_all().await.unwrap().is_empty());
+    assert_eq!(fixture.pipeline_repo.find_all().await.unwrap(), []);
 
     let existing = use_cases
         .create(
@@ -254,7 +256,7 @@ async fn an_inline_definition_is_validated_like_text() {
         assert!(matches!(error, Error::Validation(_)), "{error:?}");
         assert!(error.to_string().contains(expected), "{error}");
     }
-    assert!(fixture.pipeline_repo.find_all().await.unwrap().is_empty());
+    assert_eq!(fixture.pipeline_repo.find_all().await.unwrap(), []);
 }
 
 #[rstest]
@@ -276,5 +278,5 @@ async fn a_malformed_text_definition_is_rejected_as_such(#[case] config: serde_j
 
     assert!(matches!(error, Error::Validation(_)), "{error:?}");
     assert!(error.to_string().contains("yaml, toml or json"), "{error}");
-    assert!(fixture.pipeline_repo.find_all().await.unwrap().is_empty());
+    assert_eq!(fixture.pipeline_repo.find_all().await.unwrap(), []);
 }

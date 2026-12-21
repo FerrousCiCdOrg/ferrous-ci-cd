@@ -274,7 +274,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((renamed.name(), renamed.version()), ("renamed", 1));
-        assert!(event_publisher.get_events().await.is_empty());
+        assert_eq!(event_publisher.get_events().await, []);
 
         let mut config = create_test_config();
         config.add_trigger(Trigger::push(["main"]));
@@ -313,6 +313,6 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(error, crate::Error::Repository(_)), "{error:?}");
-        assert!(event_publisher.get_events().await.is_empty());
+        assert_eq!(event_publisher.get_events().await, []);
     }
 }
