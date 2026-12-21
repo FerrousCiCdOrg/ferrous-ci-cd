@@ -104,6 +104,9 @@ This document is the design. For how far the source follows it today (module map
   - `build_status.rs`: Build status
   - `pipeline_config.rs`: Pipeline configuration
 
+- `src/domain/pipeline_definition.rs`: Definition text formats and the parser port
+  (implemented by `src/infrastructure/pipeline_source/`)
+
 - `src/domain/repositories/`: Repository Interfaces
   - `pipeline.rs`: Pipeline repository
   - `build.rs`: Build repository

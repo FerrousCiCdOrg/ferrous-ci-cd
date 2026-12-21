@@ -79,6 +79,13 @@ impl Pipeline {
         pipeline
     }
 
+    /// Set the description of a pipeline under construction
+    #[must_use]
+    pub fn with_description(mut self, description: Option<String>) -> Self {
+        self.description = description;
+        self
+    }
+
     /// Get the pipeline ID
     pub fn id(&self) -> &PipelineId {
         &self.id
@@ -94,6 +101,26 @@ impl Pipeline {
         &self.name
     }
 
+    /// Get the pipeline description
+    pub fn description(&self) -> Option<&str> {
+        self.description.as_deref()
+    }
+
+    /// Get the configuration version, incremented by each configuration update
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+
+    /// Get the creation timestamp
+    pub fn created_at(&self) -> DateTime<Utc> {
+        self.created_at
+    }
+
+    /// Get the last update timestamp
+    pub fn updated_at(&self) -> DateTime<Utc> {
+        self.updated_at
+    }
+
     /// Get the pipeline configuration
     pub fn config(&self) -> &PipelineConfig {
         &self.config
@@ -102,6 +129,30 @@ impl Pipeline {
     /// Check if the pipeline is enabled
     pub fn is_enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// Change the name and description
+    ///
+    /// The version is not incremented: it counts configuration changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Validation`], leaving the pipeline unchanged, if
+    /// the name is empty or too long.
+    pub fn update_details(
+        &mut self,
+        name: String,
+        description: Option<String>,
+    ) -> crate::Result<()> {
+        Self::validate_name(&name)?;
+
+        if self.name != name || self.description != description {
+            self.name = name;
+            self.description = description;
+            self.updated_at = Utc::now();
+        }
+
+        Ok(())
     }
 
     /// Update the pipeline configuration
@@ -182,17 +233,23 @@ impl Pipeline {
 
     /// Validate the pipeline
     pub fn validate(&self) -> crate::Result<()> {
-        // Validate name
-        if self.name.is_empty() {
-            return Err(crate::Error::validation("Pipeline name cannot be empty"));
-        }
-
-        if self.name.len() > 255 {
-            return Err(crate::Error::validation("Pipeline name is too long"));
-        }
+        Self::validate_name(&self.name)?;
 
         // Validate configuration
         self.config.validate()?;
+
+        Ok(())
+    }
+
+    /// Validate a pipeline name
+    fn validate_name(name: &str) -> crate::Result<()> {
+        if name.is_empty() {
+            return Err(crate::Error::validation("Pipeline name cannot be empty"));
+        }
+
+        if name.len() > 255 {
+            return Err(crate::Error::validation("Pipeline name is too long"));
+        }
 
         Ok(())
     }
@@ -303,6 +360,22 @@ mod tests {
         let long_name = "a".repeat(256);
         let pipeline = Pipeline::new(project_id, long_name, config);
         assert!(pipeline.validate().is_err());
+    }
+
+    #[test]
+    fn test_update_details() {
+        let mut pipeline = create_test_pipeline();
+
+        pipeline
+            .update_details("renamed".to_string(), Some("About".to_string()))
+            .unwrap();
+        assert_eq!(pipeline.name(), "renamed");
+        assert_eq!(pipeline.description(), Some("About"));
+        assert_eq!(pipeline.version(), 1);
+
+        assert!(pipeline.update_details(String::new(), None).is_err());
+        assert_eq!(pipeline.name(), "renamed");
+        assert_eq!(pipeline.description(), Some("About"));
     }
 
     #[test]

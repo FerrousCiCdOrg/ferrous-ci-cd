@@ -16,85 +16,30 @@
 //! passed the same [`PipelineConfig::validate`] by the time anything else sees
 //! it.
 
-use std::fmt;
 use std::path::Path;
 
+use crate::domain::pipeline_definition::PipelineDefinitionParser;
 use crate::domain::value_objects::pipeline_config::PipelineConfig;
 use crate::{Error, Result};
 
-/// A textual encoding of the pipeline IR.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PipelineFormat {
-    /// YAML, the default for hand-written pipeline files.
-    Yaml,
-    /// TOML, for projects that prefer it.
-    Toml,
-    /// JSON, the canonical encoding for machine-generated definitions.
-    Json,
-}
+pub use crate::domain::pipeline_definition::PipelineFormat;
 
-impl PipelineFormat {
-    /// Pick a format from a file extension.
-    ///
-    /// Recognises `yaml`, `yml`, `toml` and `json`, case-insensitively.
-    #[must_use]
-    pub fn from_extension(extension: &str) -> Option<Self> {
-        match extension.to_ascii_lowercase().as_str() {
-            "yaml" | "yml" => Some(Self::Yaml),
-            "toml" => Some(Self::Toml),
-            "json" => Some(Self::Json),
-            _ => None,
-        }
-    }
+/// [`PipelineDefinitionParser`] backed by this module's text front-ends.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TextPipelineParser;
 
-    /// Pick a format from a path's extension.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Validation`] if the path has no extension, or one that
-    /// does not name a supported format.
-    pub fn from_path(path: &Path) -> Result<Self> {
-        let extension = path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .ok_or_else(|| {
-                Error::validation(format!(
-                    "Cannot tell the pipeline format of '{}': the file has no extension",
-                    path.display()
-                ))
-            })?;
-
-        Self::from_extension(extension).ok_or_else(|| {
-            Error::validation(format!(
-                "Unsupported pipeline format '{extension}'. Supported: yaml, yml, toml, json"
-            ))
+impl PipelineDefinitionParser for TextPipelineParser {
+    /// Parse with [`from_str`], reporting malformed text as
+    /// [`Error::Validation`]: to the port's callers a syntax error is one more
+    /// way for the submitted definition to be invalid, not an internal
+    /// serialization failure.
+    fn parse(&self, text: &str, format: PipelineFormat) -> Result<PipelineConfig> {
+        from_str(text, format).map_err(|error| match error {
+            Error::Serialization(message) => Error::validation(format!(
+                "Pipeline definition is not valid {format}: {message}"
+            )),
+            other => other,
         })
-    }
-
-    /// Whether this format can be written back out.
-    ///
-    /// TOML is read-only. The IR nests scalars after arrays of tables, which
-    /// TOML cannot represent in the order a serializer emits them, so a
-    /// round-trip through TOML would not be faithful.
-    #[must_use]
-    pub fn is_writable(self) -> bool {
-        matches!(self, Self::Yaml | Self::Json)
-    }
-
-    /// The conventional file extension for this format.
-    #[must_use]
-    pub fn extension(self) -> &'static str {
-        match self {
-            Self::Yaml => "yaml",
-            Self::Toml => "toml",
-            Self::Json => "json",
-        }
-    }
-}
-
-impl fmt::Display for PipelineFormat {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.extension())
     }
 }
 
@@ -159,5 +104,70 @@ fn parse(text: &str, format: PipelineFormat) -> Result<PipelineConfig> {
         PipelineFormat::Json => {
             serde_json::from_str(text).map_err(|error| Error::serialization(error.to_string()))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rstest::rstest;
+
+    const YAML: &str = r#"
+triggers: [{ type: Manual }]
+stages:
+  - name: build
+    jobs:
+      - name: compile
+        commands: ["cargo build"]
+"#;
+    const TOML: &str = r#"
+[[triggers]]
+type = "Manual"
+
+[[stages]]
+name = "build"
+
+[[stages.jobs]]
+name = "compile"
+commands = ["cargo build"]
+"#;
+
+    #[test]
+    fn parser_lowers_yaml_and_toml_to_the_same_ir() {
+        let yaml = TextPipelineParser
+            .parse(YAML, PipelineFormat::Yaml)
+            .unwrap();
+        let toml = TextPipelineParser
+            .parse(TOML, PipelineFormat::Toml)
+            .unwrap();
+
+        assert_eq!(yaml, toml);
+        assert_eq!(yaml.stages[0].jobs[0].name, "compile");
+    }
+
+    #[rstest]
+    #[case::yaml_syntax("stages: [", PipelineFormat::Yaml, "not valid yaml")]
+    #[case::toml_syntax("[[stages]", PipelineFormat::Toml, "not valid toml")]
+    #[case::json_syntax("{", PipelineFormat::Json, "not valid json")]
+    #[case::yaml_unknown_field("stagse: []", PipelineFormat::Yaml, "stagse")]
+    #[case::yaml_no_stages(
+        "triggers: [{ type: Manual }]",
+        PipelineFormat::Yaml,
+        "at least one stage"
+    )]
+    #[case::toml_no_stages(
+        "[[triggers]]\ntype = \"Manual\"",
+        PipelineFormat::Toml,
+        "at least one stage"
+    )]
+    fn parser_reports_every_invalid_definition_as_a_validation_error(
+        #[case] text: &str,
+        #[case] format: PipelineFormat,
+        #[case] expected: &str,
+    ) {
+        let error = TextPipelineParser.parse(text, format).unwrap_err();
+
+        assert!(matches!(error, Error::Validation(_)), "{error:?}");
+        assert!(error.to_string().contains(expected), "{error}");
     }
 }

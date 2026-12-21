@@ -34,6 +34,8 @@ Pipeline {
 #### Main Methods
 
 - `new(project_id, name, config)`: Creates a new pipeline
+- `with_description(description)`: Sets the description of a new pipeline
+- `update_details(name, description)`: Changes the name and description (version is unchanged)
 - `update_config(config)`: Updates pipeline configuration (version is incremented)
 - `enable()`: Enables the pipeline
 - `disable()`: Disables the pipeline
