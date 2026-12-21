@@ -12,7 +12,9 @@ use crate::domain::repositories::{
 use crate::domain::services::{
     agent::AgentService, build::BuildService, pipeline::PipelineService,
 };
+use crate::infrastructure::pipeline_source::TextPipelineParser;
 use std::sync::Arc;
+use use_cases::pipeline::PipelineUseCases;
 
 /// Application instance
 pub struct Application {
@@ -20,6 +22,7 @@ pub struct Application {
     #[allow(dead_code)]
     event_publisher: Arc<dyn EventPublisher>,
     pipeline_service: Arc<PipelineService>,
+    pipeline_use_cases: PipelineUseCases,
     build_service: Arc<BuildService>,
     agent_service: Arc<AgentService>,
 }
@@ -42,13 +45,19 @@ impl Application {
         // For now, we'll return a placeholder
         // This will be properly implemented in the infrastructure layer
 
+        let pipeline_service = Arc::new(PipelineService::new(
+            create_placeholder_pipeline_repo(),
+            event_publisher.clone(),
+        ));
+
         Ok(Self {
             config,
             event_publisher: event_publisher.clone(),
-            pipeline_service: Arc::new(PipelineService::new(
-                create_placeholder_pipeline_repo(),
-                event_publisher.clone(),
-            )),
+            pipeline_use_cases: PipelineUseCases::new(
+                pipeline_service.clone(),
+                Arc::new(TextPipelineParser),
+            ),
+            pipeline_service,
             build_service: Arc::new(BuildService::new(
                 create_placeholder_build_repo(),
                 event_publisher.clone(),
@@ -68,6 +77,11 @@ impl Application {
     /// Get the pipeline service
     pub fn pipeline_service(&self) -> &PipelineService {
         &self.pipeline_service
+    }
+
+    /// Get the pipeline use cases
+    pub fn pipeline_use_cases(&self) -> &PipelineUseCases {
+        &self.pipeline_use_cases
     }
 
     /// Get the build service

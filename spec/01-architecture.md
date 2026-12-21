@@ -104,6 +104,9 @@ This document is the design. For how far the source follows it today (module map
   - `build_status.rs`: Build status
   - `pipeline_config.rs`: Pipeline configuration
 
+- `src/domain/pipeline_definition.rs`: Definition text formats and the parser port
+  (implemented by `src/infrastructure/pipeline_source/`)
+
 - `src/domain/repositories/`: Repository Interfaces
   - `pipeline.rs`: Pipeline repository
   - `build.rs`: Build repository
@@ -154,7 +157,7 @@ This document is the design. For how far the source follows it today (module map
 
 The application root wires concrete infrastructure implementations into the
 use cases: `Application::new` (`src/application/mod.rs`) selects repository
-implementations, and the schema migration use case
+implementations and the pipeline definition parser, and the schema migration use case
 (`src/application/use_cases/migration.rs`) uses
 `infrastructure::database` to open the connection pool and run migrations,
 because migrations are an operational bootstrap step with no domain interface.
