@@ -247,7 +247,8 @@ Creates a new pipeline.
 
 `config` holds the pipeline definition (see
 [`07-pipeline-definition.md`](07-pipeline-definition.md)), either inline as
-above or as the text of a definition file. `format` is `yaml`, `toml` or `json`:
+above or as the text of a definition file. `format` is `yaml`, `toml` or `json`,
+and a text definition has no other fields than these two:
 
 ```json
 {
@@ -260,7 +261,7 @@ above or as the text of a definition file. `format` is `yaml`, `toml` or `json`:
 ```
 
 An invalid definition, whether it does not parse or breaks a validation rule, is
-a validation error (`400`), and nothing is saved.
+a validation error (`400`), as is a malformed ID, and nothing is saved.
 
 **Response**: the pipeline details, as for `GET /pipelines/{pipeline_id}`.
 

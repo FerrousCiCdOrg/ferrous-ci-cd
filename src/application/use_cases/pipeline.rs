@@ -4,6 +4,9 @@
 //! [`PipelineService`] and its results back into DTOs. Definitions are parsed
 //! through the [`PipelineDefinitionParser`] port, so an invalid one is rejected
 //! with [`crate::Error::Validation`] before the repository is touched.
+//!
+//! IDs are taken as strings, as the DTOs return them, so that callers need no
+//! domain types; a malformed one is a [`crate::Error::Validation`] too.
 
 use crate::application::dto::pipeline::{
     CreatePipelineRequest, PipelineDefinitionDto, PipelineDetailsDto, PipelineDto, PipelineListDto,
@@ -14,7 +17,7 @@ use crate::domain::services::pipeline::PipelineService;
 use crate::domain::value_objects::{
     pipeline_config::PipelineConfig, pipeline_id::PipelineId, project_id::ProjectId,
 };
-use crate::Result;
+use crate::{Error, Result};
 use std::sync::Arc;
 
 /// Create, read, update and delete pipelines.
@@ -36,13 +39,14 @@ impl PipelineUseCases {
     ///
     /// # Errors
     ///
-    /// [`crate::Error::Validation`] if the definition or the name is invalid;
-    /// nothing is saved then. Repository and event publisher errors.
+    /// [`crate::Error::Validation`] if the project ID, the definition or the
+    /// name is invalid; nothing is saved then. Repository and event publisher errors.
     pub async fn create(
         &self,
-        project_id: ProjectId,
+        project_id: &str,
         request: CreatePipelineRequest,
     ) -> Result<PipelineDetailsDto> {
+        let project_id = parse_project_id(project_id)?;
         let config = self.parse(&request.config)?;
         let pipeline = self
             .service
@@ -55,9 +59,11 @@ impl PipelineUseCases {
     ///
     /// # Errors
     ///
+    /// [`crate::Error::Validation`] if the ID is malformed,
     /// [`crate::Error::NotFound`] if it does not exist. Repository errors.
-    pub async fn get(&self, pipeline_id: &PipelineId) -> Result<PipelineDetailsDto> {
-        let pipeline = self.service.get_pipeline(pipeline_id).await?;
+    pub async fn get(&self, pipeline_id: &str) -> Result<PipelineDetailsDto> {
+        let pipeline_id = parse_pipeline_id(pipeline_id)?;
+        let pipeline = self.service.get_pipeline(&pipeline_id).await?;
         Ok((&pipeline).into())
     }
 
@@ -66,9 +72,10 @@ impl PipelineUseCases {
     ///
     /// # Errors
     ///
-    /// Repository errors.
-    pub async fn list(&self, project_id: &ProjectId) -> Result<PipelineListDto> {
-        let mut pipelines = self.service.get_project_pipelines(project_id).await?;
+    /// [`crate::Error::Validation`] if the ID is malformed. Repository errors.
+    pub async fn list(&self, project_id: &str) -> Result<PipelineListDto> {
+        let project_id = parse_project_id(project_id)?;
+        let mut pipelines = self.service.get_project_pipelines(&project_id).await?;
         // Repositories promise no order.
         pipelines.sort_by_key(|pipeline| (pipeline.created_at(), *pipeline.id().as_uuid()));
         Ok(PipelineListDto {
@@ -80,18 +87,20 @@ impl PipelineUseCases {
     ///
     /// # Errors
     ///
-    /// [`crate::Error::Validation`] if the definition or the name is invalid,
+    /// [`crate::Error::Validation`] if the ID, the definition or the name is
+    /// invalid,
     /// [`crate::Error::NotFound`] if the pipeline does not exist; nothing is
     /// saved then. Repository and event publisher errors.
     pub async fn update(
         &self,
-        pipeline_id: &PipelineId,
+        pipeline_id: &str,
         request: UpdatePipelineRequest,
     ) -> Result<PipelineDetailsDto> {
+        let pipeline_id = parse_pipeline_id(pipeline_id)?;
         let config = self.parse(&request.config)?;
         let pipeline = self
             .service
-            .update_pipeline(pipeline_id, request.name, request.description, config)
+            .update_pipeline(&pipeline_id, request.name, request.description, config)
             .await?;
         Ok((&pipeline).into())
     }
@@ -100,19 +109,40 @@ impl PipelineUseCases {
     ///
     /// # Errors
     ///
+    /// [`crate::Error::Validation`] if the ID is malformed,
     /// [`crate::Error::NotFound`] if it does not exist. Repository errors.
-    pub async fn delete(&self, pipeline_id: &PipelineId) -> Result<()> {
-        self.service.delete_pipeline(pipeline_id).await
+    pub async fn delete(&self, pipeline_id: &str) -> Result<()> {
+        let pipeline_id = parse_pipeline_id(pipeline_id)?;
+        self.service.delete_pipeline(&pipeline_id).await
     }
 
     fn parse(&self, definition: &PipelineDefinitionDto) -> Result<PipelineConfig> {
         match definition {
             PipelineDefinitionDto::Text { format, text } => self.parser.parse(text, *format),
+            // Neither key exists in a configuration: this was meant as text.
+            PipelineDefinitionDto::Inline(value)
+                if value.get("format").is_some() || value.get("text").is_some() =>
+            {
+                Err(Error::validation(
+                    "A definition given as text takes exactly two fields: \
+                     `format` (yaml, toml or json) and `text` (a string)",
+                ))
+            }
             PipelineDefinitionDto::Inline(value) => {
                 self.parser.parse(&value.to_string(), PipelineFormat::Json)
             }
         }
     }
+}
+
+fn parse_pipeline_id(id: &str) -> Result<PipelineId> {
+    PipelineId::parse(id)
+        .map_err(|error| Error::validation(format!("Invalid pipeline ID '{id}': {error}")))
+}
+
+fn parse_project_id(id: &str) -> Result<ProjectId> {
+    ProjectId::parse(id)
+        .map_err(|error| Error::validation(format!("Invalid project ID '{id}': {error}")))
 }
 
 #[cfg(test)]
@@ -126,7 +156,6 @@ mod tests {
     use crate::domain::events::InMemoryEventPublisher;
     use crate::domain::repositories::pipeline::PipelineRepository;
     use crate::domain::value_objects::pipeline_config::{Job, Stage, Trigger};
-    use crate::Error;
     use mockall::mock;
 
     mock! {
@@ -218,7 +247,7 @@ mod tests {
         let project_id = ProjectId::new();
 
         let created = use_cases(repo, parser_returning(config("new")))
-            .create(project_id.clone(), create_request("ci"))
+            .create(&project_id.to_string(), create_request("ci"))
             .await
             .unwrap();
 
@@ -241,13 +270,13 @@ mod tests {
         };
 
         let error = use_cases(MockRepo::new(), rejecting())
-            .create(ProjectId::new(), create_request("ci"))
+            .create(&ProjectId::new().to_string(), create_request("ci"))
             .await
             .unwrap_err();
         assert!(matches!(error, Error::Validation(_)), "{error:?}");
 
         let error = use_cases(MockRepo::new(), rejecting())
-            .update(&PipelineId::new(), update_request("ci"))
+            .update(&PipelineId::new().to_string(), update_request("ci"))
             .await
             .unwrap_err();
         assert!(matches!(error, Error::Validation(_)), "{error:?}");
@@ -263,7 +292,7 @@ mod tests {
 
         for invalid in [no_stages, empty_stage] {
             let error = use_cases(MockRepo::new(), parser_returning(invalid.clone()))
-                .create(ProjectId::new(), create_request("ci"))
+                .create(&ProjectId::new().to_string(), create_request("ci"))
                 .await
                 .unwrap_err();
             assert!(matches!(error, Error::Validation(_)), "{error:?}");
@@ -272,7 +301,7 @@ mod tests {
             repo.expect_find_by_id()
                 .returning(|_| Ok(Some(pipeline("ci"))));
             let error = use_cases(repo, parser_returning(invalid))
-                .update(&PipelineId::new(), update_request("ci"))
+                .update(&PipelineId::new().to_string(), update_request("ci"))
                 .await
                 .unwrap_err();
             assert!(matches!(error, Error::Validation(_)), "{error:?}");
@@ -282,7 +311,7 @@ mod tests {
     #[tokio::test]
     async fn an_invalid_name_is_never_saved() {
         let error = use_cases(MockRepo::new(), parser_returning(config("new")))
-            .create(ProjectId::new(), create_request(""))
+            .create(&ProjectId::new().to_string(), create_request(""))
             .await
             .unwrap_err();
         assert!(matches!(error, Error::Validation(_)), "{error:?}");
@@ -291,7 +320,7 @@ mod tests {
         repo.expect_find_by_id()
             .returning(|_| Ok(Some(pipeline("ci"))));
         let error = use_cases(repo, parser_returning(config("new")))
-            .update(&PipelineId::new(), update_request(""))
+            .update(&PipelineId::new().to_string(), update_request(""))
             .await
             .unwrap_err();
         assert!(matches!(error, Error::Validation(_)), "{error:?}");
@@ -305,7 +334,10 @@ mod tests {
         repo.expect_find_by_id()
             .returning(move |_| Ok(Some(stored.clone())));
 
-        let found = use_cases(repo, MockParser::new()).get(&id).await.unwrap();
+        let found = use_cases(repo, MockParser::new())
+            .get(&id.to_string())
+            .await
+            .unwrap();
 
         assert_eq!(found.pipeline.id, id.to_string());
         assert_eq!(found.config, config("old"));
@@ -322,7 +354,7 @@ mod tests {
             .returning(move |_| Ok(vec![second.clone(), first.clone()]));
 
         let list = use_cases(repo, MockParser::new())
-            .list(&ProjectId::new())
+            .list(&ProjectId::new().to_string())
             .await
             .unwrap();
 
@@ -343,7 +375,7 @@ mod tests {
             .returning(|_| Ok(()));
 
         let updated = use_cases(repo, parser_returning(config("new")))
-            .update(&id, update_request("renamed"))
+            .update(&id.to_string(), update_request("renamed"))
             .await
             .unwrap();
 
@@ -366,7 +398,7 @@ mod tests {
             .returning(|_| Ok(()));
 
         use_cases(repo, MockParser::new())
-            .delete(&id)
+            .delete(&id.to_string())
             .await
             .unwrap();
     }
@@ -382,22 +414,40 @@ mod tests {
         let id = PipelineId::new();
 
         let error = use_cases(missing(), MockParser::new())
-            .get(&id)
+            .get(&id.to_string())
             .await
             .unwrap_err();
         assert!(matches!(error, Error::NotFound(_)), "{error:?}");
 
         let error = use_cases(missing(), parser_returning(config("new")))
-            .update(&id, update_request("ci"))
+            .update(&id.to_string(), update_request("ci"))
             .await
             .unwrap_err();
         assert!(matches!(error, Error::NotFound(_)), "{error:?}");
 
         let error = use_cases(missing(), MockParser::new())
-            .delete(&id)
+            .delete(&id.to_string())
             .await
             .unwrap_err();
         assert!(matches!(error, Error::NotFound(_)), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn malformed_ids_are_validation_errors() {
+        let use_cases = use_cases(MockRepo::new(), MockParser::new());
+        let id = "not-a-uuid";
+
+        let errors = [
+            use_cases.create(id, create_request("ci")).await.err(),
+            use_cases.get(id).await.err(),
+            use_cases.list(id).await.err(),
+            use_cases.update(id, update_request("ci")).await.err(),
+            use_cases.delete(id).await.err(),
+        ];
+
+        for error in errors {
+            assert!(matches!(error, Some(Error::Validation(_))), "{error:?}");
+        }
     }
 
     #[tokio::test]
@@ -407,7 +457,7 @@ mod tests {
             .returning(|_| Err(Error::repository("disk full")));
 
         let error = use_cases(repo, parser_returning(config("new")))
-            .create(ProjectId::new(), create_request("ci"))
+            .create(&ProjectId::new().to_string(), create_request("ci"))
             .await
             .unwrap_err();
 

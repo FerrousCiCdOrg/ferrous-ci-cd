@@ -70,8 +70,11 @@ pub struct PipelineListDto {
 
 /// A pipeline definition submitted by a client. Both forms go through the
 /// same parser and validation.
+///
+/// An object that is not exactly a `Text` deserializes as `Inline`; the use
+/// cases reject it there, so no submitted field is silently dropped.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub enum PipelineDefinitionDto {
     /// The text of a definition file.
     Text {
