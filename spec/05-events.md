@@ -341,7 +341,7 @@ Events are persisted for the following purposes:
 
 Events generally guarantee ordering, but complete ordering is not guaranteed in distributed environments. If ordering is important, consider including sequence numbers in events.
 
-Local run events are an exception: they are not `DomainEvent`s of the `Build` aggregate, and each run's events carry a sequence number that is totally ordered within the run. Their schema and cursor semantics are defined in [Local Execution Contract](./08-local-execution.md#event-stream).
+Local run events are an exception: they are not `DomainEvent`s of the `Build` aggregate, and each run's events carry a sequence number that is totally ordered within the run. Their schema and cursor semantics are defined in [Local Execution Contract](./08-local-execution/documents.md#event-stream).
 
 ## Event Idempotency
 
