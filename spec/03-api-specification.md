@@ -187,7 +187,7 @@ Deletes a project.
 
 #### GET /projects/{project_id}/pipelines
 
-Gets a list of pipelines for a project.
+Gets a list of pipelines for a project, oldest first.
 
 **Authentication**: Required
 
@@ -197,6 +197,7 @@ Gets a list of pipelines for a project.
   "pipelines": [
     {
       "id": "uuid",
+      "project_id": "uuid",
       "name": "CI Pipeline",
       "description": "Continuous Integration Pipeline",
       "enabled": true,
@@ -236,7 +237,7 @@ Creates a new pipeline.
     ],
     "triggers": [
       {
-        "type": "push",
+        "type": "Push",
         "branches": ["main", "develop"]
       }
     ]
@@ -244,15 +245,37 @@ Creates a new pipeline.
 }
 ```
 
+`config` holds the pipeline definition (see
+[`07-pipeline-definition.md`](07-pipeline-definition.md)), either inline as
+above or as the text of a definition file. `format` is `yaml`, `toml` or `json`:
+
+```json
+{
+  "name": "CI Pipeline",
+  "config": {
+    "format": "yaml",
+    "text": "triggers: [{ type: Manual }]\nstages: ..."
+  }
+}
+```
+
+An invalid definition, whether it does not parse or breaks a validation rule, is
+a validation error (`400`), and nothing is saved.
+
+**Response**: the pipeline details, as for `GET /pipelines/{pipeline_id}`.
+
 #### GET /pipelines/{pipeline_id}
 
-Gets pipeline details.
+Gets pipeline details: the fields of the list entry plus `config`, the validated
+configuration.
 
 **Authentication**: Required
 
 #### PUT /pipelines/{pipeline_id}
 
-Updates a pipeline.
+Replaces a pipeline's name, description and configuration. The request body and
+the errors are those of the create request; omitting `description` clears it.
+`version` is incremented only when the configuration changes.
 
 **Authentication**: Required (Developer or above)
 

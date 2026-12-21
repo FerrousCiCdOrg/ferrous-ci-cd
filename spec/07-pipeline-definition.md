@@ -104,6 +104,12 @@ file extension. Loading validates.
 let config = pipeline_source::from_path("ferrous.yaml")?;
 ```
 
+The application layer reaches the same parser through the domain port
+`domain::pipeline_definition::PipelineDefinitionParser`, implemented by
+`TextPipelineParser`. The port reports malformed text as `Error::Validation`,
+like any other invalid definition; `from_str` and `from_path` keep
+`Error::Serialization` for it.
+
 YAML and JSON can also be written back out. TOML is read-only: the IR nests
 scalars after arrays of tables, which TOML cannot represent in the order a
 serializer emits them, so a TOML round-trip would not be faithful.

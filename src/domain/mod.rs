@@ -5,6 +5,7 @@
 pub mod entities;
 pub mod events;
 pub mod execution;
+pub mod pipeline_definition;
 pub mod pipeline_dsl;
 pub mod repositories;
 pub mod services;
