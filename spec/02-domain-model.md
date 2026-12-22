@@ -383,11 +383,19 @@ trait PipelineRepository: Send + Sync {
 ```rust
 #[async_trait]
 trait BuildRepository: Send + Sync {
-    async fn save(&self, build: &mut Build) -> Result<()>;
+    async fn save(&self, build: &Build) -> Result<()>;
     async fn find_by_id(&self, id: &BuildId) -> Result<Option<Build>>;
-    async fn find_by_pipeline_id(&self, pipeline_id: &PipelineId) -> Result<Vec<Build>>;
-    async fn find_running_builds(&self) -> Result<Vec<Build>>;
-    async fn get_next_build_number(&self, pipeline_id: &PipelineId) -> Result<u64>;
+    async fn find_by_pipeline(&self, pipeline_id: &PipelineId) -> Result<Vec<Build>>;
+    async fn find_by_project(&self, project_id: &ProjectId) -> Result<Vec<Build>>;
+    // One page of the builds that match all given filters
+    async fn query(&self, options: BuildQueryOptions) -> Result<Vec<Build>>;
+    // The number of matching builds on all pages
+    async fn count(&self, options: &BuildQueryOptions) -> Result<u64>;
+    async fn find_running(&self) -> Result<Vec<Build>>;
+    async fn next_build_number(&self, pipeline_id: &PipelineId) -> Result<u64>;
+    async fn update(&self, build: &Build) -> Result<()>;
+    async fn delete(&self, id: &BuildId) -> Result<()>;
+    async fn count_by_status(&self, status: &BuildStatus) -> Result<u64>;
 }
 ```
 
