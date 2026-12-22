@@ -7,7 +7,7 @@ use crate::domain::entities::{
 };
 use crate::domain::repositories::{
     agent::AgentRepository,
-    build::{BuildQueryOptions, BuildRepository},
+    build::{BuildQueryOptions, BuildRepository, BuildSortField},
     pipeline::PipelineRepository,
 };
 use crate::domain::value_objects::{
@@ -112,6 +112,18 @@ impl InMemoryBuildRepository {
     }
 }
 
+/// Whether a build passes all filters of the options
+fn matches_filters(build: &Build, options: &BuildQueryOptions) -> bool {
+    fn passes<T: PartialEq + ?Sized>(filter: Option<&T>, value: &T) -> bool {
+        filter.is_none_or(|wanted| wanted == value)
+    }
+
+    passes(options.project_id.as_ref(), build.project_id())
+        && passes(options.pipeline_id.as_ref(), build.pipeline_id())
+        && passes(options.status.as_ref(), build.status())
+        && passes(options.branch.as_deref(), build.branch())
+}
+
 #[async_trait]
 impl BuildRepository for InMemoryBuildRepository {
     async fn save(&self, build: &Build) -> crate::Result<()> {
@@ -143,10 +155,40 @@ impl BuildRepository for InMemoryBuildRepository {
             .collect())
     }
 
-    async fn query(&self, _options: BuildQueryOptions) -> crate::Result<Vec<Build>> {
-        // Simplified implementation
+    async fn query(&self, options: BuildQueryOptions) -> crate::Result<Vec<Build>> {
         let builds = self.builds.read().await;
-        Ok(builds.values().cloned().collect())
+        let mut matching: Vec<&Build> = builds
+            .values()
+            .filter(|build| matches_filters(build, &options))
+            .collect();
+
+        matching.sort_by(|a, b| {
+            let by_field = match options.sort_by {
+                BuildSortField::CreatedAt => a.created_at().cmp(&b.created_at()),
+                BuildSortField::Number => a.number().cmp(&b.number()),
+            };
+            let order = by_field.then_with(|| a.id().as_uuid().cmp(b.id().as_uuid()));
+            if options.sort_desc {
+                order.reverse()
+            } else {
+                order
+            }
+        });
+
+        Ok(matching
+            .into_iter()
+            .skip(options.offset.unwrap_or(0))
+            .take(options.limit.unwrap_or(usize::MAX))
+            .cloned()
+            .collect())
+    }
+
+    async fn count(&self, options: &BuildQueryOptions) -> crate::Result<u64> {
+        let builds = self.builds.read().await;
+        Ok(builds
+            .values()
+            .filter(|build| matches_filters(build, options))
+            .count() as u64)
     }
 
     async fn find_running(&self) -> crate::Result<Vec<Build>> {

@@ -2,6 +2,7 @@
 //!
 //! This module contains the heart of the business logic following Domain-Driven Design principles.
 
+pub mod build_logs;
 pub mod entities;
 pub mod events;
 pub mod execution;
