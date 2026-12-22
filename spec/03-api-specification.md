@@ -302,7 +302,7 @@ Disables a pipeline.
 
 #### GET /projects/{project_id}/builds
 
-Gets a list of builds for a project.
+Gets a list of builds for a project, newest first.
 
 **Authentication**: Required
 
@@ -310,8 +310,12 @@ Gets a list of builds for a project.
 - `status` (optional): Filter by status (pending, running, success, failed, cancelled)
 - `pipeline_id` (optional): Filter by pipeline ID
 - `branch` (optional): Filter by branch
-- `page` (optional): Page number
-- `limit` (optional): Number of items per page
+- `page` (optional): Page number, starting at 1 (default 1)
+- `limit` (optional): Number of items per page, 1 to 100 (default 20)
+
+All given filters must match. A `page` or `limit` out of range is a validation
+error (`400`), as is a malformed ID or an unknown status. `total` counts the
+matching builds on all pages; a page past the end is empty.
 
 **レスポンス**:
 ```json
@@ -341,6 +345,18 @@ Gets a list of builds for a project.
 }
 ```
 
+Fields without a value yet, such as `started_at` of a pending build, are `null`.
+`trigger.type` is one of:
+
+| `type` | Other fields |
+| --- | --- |
+| `manual` | `user_id` |
+| `push` | |
+| `pull_request` | `pr_number` |
+| `schedule` | `cron` |
+| `api` | none; the token is never returned |
+| `webhook` | `source` |
+
 #### POST /projects/{project_id}/builds
 
 Triggers a new build.
@@ -358,6 +374,19 @@ Triggers a new build.
   }
 }
 ```
+
+`parameters` is optional; the other fields are required and unknown ones are
+rejected. The build starts as `pending`, and its trigger is `manual` with the ID
+of the authenticated user.
+
+Nothing is saved if the request is rejected:
+
+- `400`: a malformed ID, or a blank `branch` or `commit_sha`
+- `404`: the project has no such pipeline, whether it does not exist or belongs
+  to another project
+- `409`: the pipeline is disabled
+
+**Response**: the build details, as for `GET /builds/{build_id}`.
 
 #### GET /builds/{build_id}
 
@@ -390,14 +419,19 @@ Gets build details.
     "/artifacts/build-123/app.tar.gz"
   ],
   "logs_url": "/api/v1/builds/uuid/logs",
+  "error_message": null,
   "created_at": "2024-01-01T00:00:00Z",
   "updated_at": "2024-01-01T00:05:00Z"
 }
 ```
 
+`error_message` says why a failed build failed. `duration_seconds` is `null`
+unless the build has both started and ended.
+
 #### GET /builds/{build_id}/logs
 
-Gets build logs.
+Gets the build's log so far, which is empty if it has written nothing. An
+unknown build is not found (`404`).
 
 **Authentication**: Required
 
@@ -414,9 +448,12 @@ Content-Type: text/plain
 
 #### POST /builds/{build_id}/cancel
 
-Cancels a build.
+Cancels a pending or running build. A build that has ended, or was cancelled
+before, is a conflict (`409`).
 
 **Authentication**: Required (Developer or above)
+
+**Response**: the build details, as for `GET /builds/{build_id}`.
 
 ### Agents
 
