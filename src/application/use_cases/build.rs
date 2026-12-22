@@ -406,6 +406,11 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(error.status_code(), status, "{error:?}");
+            if status == 404 {
+                // One message for both, so that a client cannot tell that the
+                // pipeline exists in another project.
+                assert_eq!(error.to_string(), "Not found: Pipeline not found");
+            }
         }
     }
 

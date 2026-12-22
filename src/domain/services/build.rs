@@ -266,6 +266,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_failed_save_publishes_nothing() {
+        let mut repo = MockRepo::new();
+        repo.expect_next_build_number().returning(|_| Ok(1));
+        repo.expect_save()
+            .times(1)
+            .returning(|_| Err(crate::Error::repository("disk full")));
+        let (service, publisher) = service(repo);
+
+        let error = service
+            .create_build(
+                PipelineId::new(),
+                ProjectId::new(),
+                "abc123".to_string(),
+                "main".to_string(),
+                BuildTrigger::Push,
+            )
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, crate::Error::Repository(_)), "{error:?}");
+        assert_eq!(publisher.get_events().await, []);
+    }
+
+    #[tokio::test]
     async fn test_failed_update_publishes_nothing() {
         let stored = stored_build();
         let id = stored.id().clone();
