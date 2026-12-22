@@ -6,7 +6,19 @@ use crate::domain::value_objects::{
 };
 use async_trait::async_trait;
 
+/// Field to sort builds by
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BuildSortField {
+    /// Creation time
+    #[default]
+    CreatedAt,
+    /// Build number, which counts per pipeline
+    Number,
+}
+
 /// Build query options
+///
+/// All given filters must match.
 #[derive(Debug, Clone, Default)]
 pub struct BuildQueryOptions {
     /// Filter by project ID
@@ -27,8 +39,9 @@ pub struct BuildQueryOptions {
     /// Offset for pagination
     pub offset: Option<usize>,
 
-    /// Sort by field
-    pub sort_by: Option<String>,
+    /// Sort by field; builds that are equal in it are ordered by ID, so that
+    /// pages neither repeat nor skip builds
+    pub sort_by: BuildSortField,
 
     /// Sort descending
     pub sort_desc: bool,
@@ -51,6 +64,9 @@ pub trait BuildRepository: Send + Sync {
 
     /// Find builds with query options
     async fn query(&self, options: BuildQueryOptions) -> crate::Result<Vec<Build>>;
+
+    /// Count the builds that match the filters, ignoring `limit` and `offset`
+    async fn count(&self, options: &BuildQueryOptions) -> crate::Result<u64>;
 
     /// Find running builds
     async fn find_running(&self) -> crate::Result<Vec<Build>>;

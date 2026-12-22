@@ -257,17 +257,19 @@ UserDeactivated {
 
 ### Event Publishing
 
-Events are published within entity methods. Entities retrieve events using the `take_events()` method and persist them via the repository's `save()` method.
+Entity methods record events. A domain service takes them with `take_events()`
+before it saves the entity, and publishes them after the save succeeded. The
+stored entity therefore carries no pending events, so a later update does not
+publish them again, and a failed save publishes nothing.
 
 ```rust
 // エンティティ内でイベントを追加
 self.events.push(DomainEvent::BuildCreated { ... });
 
-// リポジトリでイベントを取得して発行
+// Take the events, save the entity, then publish
 let events = build.take_events();
-for event in events {
-    event_publisher.publish(event).await?;
-}
+repository.save(&build).await?;
+event_publisher.publish_batch(events).await?;
 ```
 
 ### Event Handlers

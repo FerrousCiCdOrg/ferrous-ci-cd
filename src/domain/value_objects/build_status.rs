@@ -28,6 +28,19 @@ impl BuildStatus {
         )
     }
 
+    /// Check if a build in this status may move to `next`
+    ///
+    /// This is the only definition of the build state machine (spec 02,
+    /// "Build Aggregate"). No status may move to itself.
+    #[must_use]
+    pub fn can_transition_to(&self, next: &BuildStatus) -> bool {
+        match self {
+            BuildStatus::Pending => matches!(next, BuildStatus::Running | BuildStatus::Cancelled),
+            BuildStatus::Running => next.is_terminal(),
+            BuildStatus::Success | BuildStatus::Failed | BuildStatus::Cancelled => false,
+        }
+    }
+
     /// Check if the build is in progress
     pub fn is_in_progress(&self) -> bool {
         matches!(self, BuildStatus::Running)
@@ -89,6 +102,29 @@ mod tests {
         assert!(BuildStatus::Success.is_terminal());
         assert!(BuildStatus::Failed.is_terminal());
         assert!(BuildStatus::Cancelled.is_terminal());
+    }
+
+    #[test]
+    fn test_only_the_documented_transitions_are_allowed() {
+        use BuildStatus::{Cancelled, Failed, Pending, Running, Success};
+        let all = [Pending, Running, Success, Failed, Cancelled];
+        let allowed = [
+            (Pending, Running),
+            (Pending, Cancelled),
+            (Running, Success),
+            (Running, Failed),
+            (Running, Cancelled),
+        ];
+
+        for from in &all {
+            for to in &all {
+                assert_eq!(
+                    from.can_transition_to(to),
+                    allowed.contains(&(from.clone(), to.clone())),
+                    "{from} -> {to}"
+                );
+            }
+        }
     }
 
     #[test]

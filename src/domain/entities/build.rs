@@ -8,6 +8,7 @@ use crate::domain::value_objects::{
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fmt;
 
 /// Build entity representing an execution of a pipeline
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,7 +78,7 @@ pub struct Build {
 }
 
 /// Build trigger types
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type")]
 pub enum BuildTrigger {
     /// Manual trigger by a user
@@ -92,6 +93,24 @@ pub enum BuildTrigger {
     Api { token: String },
     /// Webhook trigger
     Webhook { source: String },
+}
+
+/// Written by hand to keep the token of [`BuildTrigger::Api`] out of logs and
+/// error messages.
+impl fmt::Debug for BuildTrigger {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Manual { user_id } => f.debug_struct("Manual").field("user_id", user_id).finish(),
+            Self::Push => f.write_str("Push"),
+            Self::PullRequest { pr_number } => f
+                .debug_struct("PullRequest")
+                .field("pr_number", pr_number)
+                .finish(),
+            Self::Schedule { cron } => f.debug_struct("Schedule").field("cron", cron).finish(),
+            Self::Api { token: _ } => f.debug_struct("Api").field("token", &"[redacted]").finish(),
+            Self::Webhook { source } => f.debug_struct("Webhook").field("source", source).finish(),
+        }
+    }
 }
 
 impl Build {
@@ -142,6 +161,28 @@ impl Build {
         build
     }
 
+    /// Set the build parameters
+    #[must_use]
+    pub fn with_parameters(mut self, parameters: HashMap<String, String>) -> Self {
+        self.parameters = parameters;
+        self
+    }
+
+    /// Check that the build names what to build
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::Validation`] if the branch or the commit SHA is blank.
+    pub fn validate(&self) -> crate::Result<()> {
+        if self.branch.trim().is_empty() {
+            return Err(crate::Error::validation("Branch cannot be empty"));
+        }
+        if self.commit_sha.trim().is_empty() {
+            return Err(crate::Error::validation("Commit SHA cannot be empty"));
+        }
+        Ok(())
+    }
+
     /// Get the build ID
     pub fn id(&self) -> &BuildId {
         &self.id
@@ -167,6 +208,81 @@ impl Build {
         &self.status
     }
 
+    /// Get the Git commit SHA
+    pub fn commit_sha(&self) -> &str {
+        &self.commit_sha
+    }
+
+    /// Get the Git branch
+    pub fn branch(&self) -> &str {
+        &self.branch
+    }
+
+    /// Get the commit message
+    pub fn commit_message(&self) -> Option<&str> {
+        self.commit_message.as_deref()
+    }
+
+    /// Get the commit author
+    pub fn commit_author(&self) -> Option<&str> {
+        self.commit_author.as_deref()
+    }
+
+    /// Get the agent the build was started on
+    pub fn agent_id(&self) -> Option<&AgentId> {
+        self.agent_id.as_ref()
+    }
+
+    /// Get the build parameters
+    pub fn parameters(&self) -> &HashMap<String, String> {
+        &self.parameters
+    }
+
+    /// Get the environment variables
+    pub fn environment(&self) -> &HashMap<String, String> {
+        &self.environment
+    }
+
+    /// Get the time the build started
+    pub fn started_at(&self) -> Option<DateTime<Utc>> {
+        self.started_at
+    }
+
+    /// Get the time the build succeeded, failed or was cancelled
+    pub fn completed_at(&self) -> Option<DateTime<Utc>> {
+        self.completed_at
+    }
+
+    /// Get the trigger of the build
+    pub fn trigger(&self) -> &BuildTrigger {
+        &self.trigger
+    }
+
+    /// Get the logs URL
+    pub fn logs_url(&self) -> Option<&str> {
+        self.logs_url.as_deref()
+    }
+
+    /// Get the artifacts produced by the build
+    pub fn artifacts(&self) -> &[String] {
+        &self.artifacts
+    }
+
+    /// Get the error message of a failed build
+    pub fn error_message(&self) -> Option<&str> {
+        self.error_message.as_deref()
+    }
+
+    /// Get the creation time
+    pub fn created_at(&self) -> DateTime<Utc> {
+        self.created_at
+    }
+
+    /// Get the time of the last change
+    pub fn updated_at(&self) -> DateTime<Utc> {
+        self.updated_at
+    }
+
     /// Get the build duration
     pub fn duration(&self) -> Option<Duration> {
         match (self.started_at, self.completed_at) {
@@ -176,16 +292,15 @@ impl Build {
     }
 
     /// Start the build
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::Conflict`] unless the build is pending; it is left
+    /// unchanged then.
     pub fn start(&mut self, agent_id: AgentId) -> crate::Result<()> {
-        if self.status != BuildStatus::Pending {
-            return Err(crate::Error::build("Build is not in pending state"));
-        }
-
-        self.status = BuildStatus::Running;
+        let started_at = self.transition_to(BuildStatus::Running)?;
         self.agent_id = Some(agent_id.clone());
-        let started_at = Utc::now();
         self.started_at = Some(started_at);
-        self.updated_at = Utc::now();
 
         self.events.push(DomainEvent::BuildStarted {
             build_id: self.id.clone(),
@@ -197,63 +312,73 @@ impl Build {
     }
 
     /// Complete the build successfully
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::Conflict`] unless the build is running; it is left
+    /// unchanged then.
     pub fn succeed(&mut self) -> crate::Result<()> {
-        if self.status != BuildStatus::Running {
-            return Err(crate::Error::build("Build is not running"));
-        }
-
-        self.status = BuildStatus::Success;
-        let completed_at = Utc::now();
-        self.completed_at = Some(completed_at);
-        self.updated_at = Utc::now();
-
-        self.events.push(DomainEvent::BuildCompleted {
-            build_id: self.id.clone(),
-            status: BuildStatus::Success,
-            completed_at,
-        });
-
-        Ok(())
+        self.complete(BuildStatus::Success)
     }
 
     /// Fail the build
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::Conflict`] unless the build is running; it is left
+    /// unchanged then.
     pub fn fail(&mut self, error: String) -> crate::Result<()> {
-        if self.status != BuildStatus::Running {
-            return Err(crate::Error::build("Build is not running"));
-        }
-
-        self.status = BuildStatus::Failed;
+        self.complete(BuildStatus::Failed)?;
         self.error_message = Some(error);
-        let completed_at = Utc::now();
-        self.completed_at = Some(completed_at);
-        self.updated_at = Utc::now();
-
-        self.events.push(DomainEvent::BuildCompleted {
-            build_id: self.id.clone(),
-            status: BuildStatus::Failed,
-            completed_at,
-        });
-
         Ok(())
     }
 
     /// Cancel the build
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::Conflict`] unless the build is pending or running; it is
+    /// left unchanged then.
     pub fn cancel(&mut self) -> crate::Result<()> {
-        if self.status == BuildStatus::Success || self.status == BuildStatus::Failed {
-            return Err(crate::Error::build("Cannot cancel completed build"));
-        }
-
-        self.status = BuildStatus::Cancelled;
-        let completed_at = Utc::now();
-        self.completed_at = Some(completed_at);
-        self.updated_at = Utc::now();
+        let cancelled_at = self.transition_to(BuildStatus::Cancelled)?;
+        self.completed_at = Some(cancelled_at);
 
         self.events.push(DomainEvent::BuildCancelled {
             build_id: self.id.clone(),
-            cancelled_at: completed_at,
+            cancelled_at,
         });
 
         Ok(())
+    }
+
+    /// Finish a running build and record the event
+    fn complete(&mut self, status: BuildStatus) -> crate::Result<()> {
+        let completed_at = self.transition_to(status.clone())?;
+        self.completed_at = Some(completed_at);
+
+        self.events.push(DomainEvent::BuildCompleted {
+            build_id: self.id.clone(),
+            status,
+            completed_at,
+        });
+
+        Ok(())
+    }
+
+    /// Change the status if [`BuildStatus::can_transition_to`] allows it, and
+    /// return the time of the change
+    fn transition_to(&mut self, next: BuildStatus) -> crate::Result<DateTime<Utc>> {
+        if !self.status.can_transition_to(&next) {
+            return Err(crate::Error::conflict(format!(
+                "Build {} cannot change from {} to {next}",
+                self.id, self.status
+            )));
+        }
+
+        let now = Utc::now();
+        self.status = next;
+        self.updated_at = now;
+        Ok(now)
     }
 
     /// Add a build parameter
@@ -387,6 +512,72 @@ mod tests {
         // Duplicate artifacts should not be added
         build.add_artifact("/path/to/artifact1".to_string());
         assert_eq!(build.artifacts.len(), 2);
+    }
+
+    /// A build in each status, with no pending events.
+    fn build_in(status: &BuildStatus) -> Build {
+        let mut build = create_test_build();
+        if !matches!(status, BuildStatus::Pending | BuildStatus::Cancelled) {
+            build.start(AgentId::new()).unwrap();
+        }
+        match status {
+            BuildStatus::Pending | BuildStatus::Running => {}
+            BuildStatus::Success => build.succeed().unwrap(),
+            BuildStatus::Failed => build.fail("broken".to_string()).unwrap(),
+            BuildStatus::Cancelled => build.cancel().unwrap(),
+        }
+        build.take_events();
+        assert_eq!(build.status(), status);
+        build
+    }
+
+    #[test]
+    fn test_transitions_follow_the_status_and_rejected_ones_change_nothing() {
+        use BuildStatus::{Cancelled, Failed, Pending, Running, Success};
+        type Operation = fn(&mut Build) -> crate::Result<()>;
+        let operations: [(BuildStatus, &str, Operation); 4] = [
+            (Running, "build.started", |b| b.start(AgentId::new())),
+            (Success, "build.completed", Build::succeed),
+            (Failed, "build.completed", |b| b.fail("new".to_string())),
+            (Cancelled, "build.cancelled", Build::cancel),
+        ];
+
+        for from in [Pending, Running, Success, Failed, Cancelled] {
+            for (to, event_type, operation) in &operations {
+                let mut build = build_in(&from);
+                // Covers every field, the pending events included.
+                let before = serde_json::to_value(&build).unwrap();
+
+                let result = operation(&mut build);
+
+                if from.can_transition_to(to) {
+                    assert!(result.is_ok(), "{from} -> {to}: {result:?}");
+                    assert_eq!(build.status(), to);
+                    let events = build.take_events();
+                    assert_eq!(events.len(), 1, "{from} -> {to}");
+                    assert_eq!(events[0].event_type(), *event_type);
+                } else {
+                    assert!(
+                        matches!(result, Err(crate::Error::Conflict(_))),
+                        "{from} -> {to}: {result:?}"
+                    );
+                    assert_eq!(serde_json::to_value(&build).unwrap(), before);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_debug_output_hides_the_api_token() {
+        let mut build = create_test_build();
+        build.trigger = BuildTrigger::Api {
+            token: "s3cret".to_string(),
+        };
+
+        let debug = format!("{build:?}");
+
+        assert!(!debug.contains("s3cret"), "{debug}");
+        assert!(debug.contains("[redacted]"), "{debug}");
     }
 
     #[test]

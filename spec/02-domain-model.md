@@ -108,19 +108,44 @@ enum BuildTrigger {
 #### State Machine
 
 ```
-Pending → Running → Success
-              ↓
-           Failed
-              ↓
-         Cancelled (at any point)
+Pending ─→ Running ─→ Success
+   │          ├─────→ Failed
+   └──────────┴─────→ Cancelled
 ```
+
+| From | Allowed next status |
+| --- | --- |
+| Pending | Running, Cancelled |
+| Running | Success, Failed, Cancelled |
+| Success, Failed, Cancelled | none |
+
+`BuildStatus::can_transition_to` is the only definition of these transitions.
+Any other change is a conflict error; it leaves the build as it was and
+publishes no event.
 
 #### Business Rules
 
 1. Builds start in Pending state
 2. Only Running builds can succeed or fail
-3. Completed builds (Success/Failed) cannot be cancelled
+3. Completed builds (Success/Failed) cannot be cancelled, and a cancelled build
+   cannot be cancelled again
 4. Build numbers are assigned sequentially per pipeline
+5. The branch and the commit SHA cannot be blank
+6. The token of an `Api` trigger is a credential: it never appears in API
+   responses, logs or error messages
+
+#### Build Logs
+
+Logs are not part of the aggregate. They are read through a port, which the
+execution backend's log storage is to implement:
+
+```rust
+#[async_trait]
+trait BuildLogReader: Send + Sync {
+    // The log so far, as text; empty if the build has written nothing
+    async fn read(&self, build_id: &BuildId) -> Result<String>;
+}
+```
 
 #### Domain Events
 
@@ -358,11 +383,19 @@ trait PipelineRepository: Send + Sync {
 ```rust
 #[async_trait]
 trait BuildRepository: Send + Sync {
-    async fn save(&self, build: &mut Build) -> Result<()>;
+    async fn save(&self, build: &Build) -> Result<()>;
     async fn find_by_id(&self, id: &BuildId) -> Result<Option<Build>>;
-    async fn find_by_pipeline_id(&self, pipeline_id: &PipelineId) -> Result<Vec<Build>>;
-    async fn find_running_builds(&self) -> Result<Vec<Build>>;
-    async fn get_next_build_number(&self, pipeline_id: &PipelineId) -> Result<u64>;
+    async fn find_by_pipeline(&self, pipeline_id: &PipelineId) -> Result<Vec<Build>>;
+    async fn find_by_project(&self, project_id: &ProjectId) -> Result<Vec<Build>>;
+    // One page of the builds that match all given filters
+    async fn query(&self, options: BuildQueryOptions) -> Result<Vec<Build>>;
+    // The number of matching builds on all pages
+    async fn count(&self, options: &BuildQueryOptions) -> Result<u64>;
+    async fn find_running(&self) -> Result<Vec<Build>>;
+    async fn next_build_number(&self, pipeline_id: &PipelineId) -> Result<u64>;
+    async fn update(&self, build: &Build) -> Result<()>;
+    async fn delete(&self, id: &BuildId) -> Result<()>;
+    async fn count_by_status(&self, status: &BuildStatus) -> Result<u64>;
 }
 ```
 
