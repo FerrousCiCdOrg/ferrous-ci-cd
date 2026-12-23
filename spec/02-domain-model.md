@@ -202,8 +202,9 @@ struct ProjectSettings {
 
 #### Business Rules
 
-1. Project name must not be blank, and must be unique among projects. Names are
-   compared exactly; a project may be renamed to its own name
+1. Project name must not be blank or start or end with whitespace, and must be
+   unique among projects. Names are compared exactly; a project may be renamed to
+   its own name
 2. Repository URL must be allowed (see below)
 3. Default branch must not be blank
 4. An update changes only the given values. All of them are validated before
@@ -225,7 +226,8 @@ credential. Allowed are:
 
 Rejected are:
 
-- blank URLs, and URLs with whitespace or control characters
+- blank URLs, and URLs with whitespace or control characters, also
+  percent-encoded control characters (`%0A`)
 - URLs, hosts, user names and scp-like paths that start with `-`, which Git or
   SSH could read as an option
 - every other scheme, such as `file`, remote helpers (`ext::`) and local paths

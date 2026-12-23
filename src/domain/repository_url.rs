@@ -21,6 +21,11 @@ pub fn validate_repository_url(url: &str) -> Result<()> {
     if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return invalid("Repository URL cannot contain whitespace or control characters");
     }
+    // Git decodes these, and an encoded newline can then forge a line of the
+    // credential helper protocol.
+    if has_encoded_control(url) {
+        return invalid("Repository URL cannot contain encoded control characters");
+    }
     if url.starts_with('-') {
         return invalid("Repository URL cannot start with '-'");
     }
@@ -131,6 +136,15 @@ fn validate_path(path: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether `url` contains `%00` to `%1F` or `%7F`.
+fn has_encoded_control(url: &str) -> bool {
+    url.as_bytes().windows(3).any(|w| {
+        w[0] == b'%'
+            && ((matches!(w[1], b'0' | b'1') && w[2].is_ascii_hexdigit())
+                || (w[1] == b'7' && w[2].eq_ignore_ascii_case(&b'f')))
+    })
+}
+
 fn invalid<T>(message: &str) -> Result<T> {
     Err(Error::validation(message))
 }
@@ -153,6 +167,7 @@ mod tests {
     #[case("git@github.com:user/repo.git")]
     #[case("deploy-bot@my_host:/srv/git/repo.git")]
     #[case("git@[2001:db8::1]:repo.git")]
+    #[case("https://example.com/my%20repo%C3%A9%7E")]
     fn accepts(#[case] url: &str) {
         validate_repository_url(url).unwrap();
     }
@@ -164,6 +179,9 @@ mod tests {
     #[case::surrounding_space(" https://example.com/repo")]
     #[case::newline("https://example.com/repo\n")]
     #[case::nul("https://example.com/re\0po")]
+    #[case::encoded_newline("https://example.com/repo%0ahost=evil")]
+    #[case::encoded_nul("ssh://git@example.com/repo%00")]
+    #[case::encoded_delete("https://example.com/repo%7f")]
     #[case::option("--upload-pack=touch@host:x")]
     #[case::file("file:///srv/repo.git")]
     #[case::ftp("ftp://example.com/repo")]
@@ -209,6 +227,7 @@ mod tests {
     #[case::ssh_password("ssh://git:s3cret@example.com/repo")]
     #[case::encoded_ssh_password("ssh://git%3As3cret@example.com/repo")]
     #[case::git_password("git://user:s3cret@example.com/repo")]
+    #[case::encoded_userinfo("https://user%3As3cret%40example.com/repo")]
     #[case::scp_password("git:s3cret@example.com:repo")]
     #[case::query("https://example.com/repo?access_token=s3cret")]
     #[case::fragment("https://example.com/repo#s3cret")]

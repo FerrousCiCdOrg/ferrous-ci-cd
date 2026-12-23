@@ -261,11 +261,18 @@ impl Project {
     /// # Errors
     ///
     /// Returns [`crate::Error::Validation`] if the name or default branch is
-    /// blank, or the repository URL is not allowed (see
-    /// [`validate_repository_url`]).
+    /// blank, the name starts or ends with whitespace, or the repository URL is
+    /// not allowed (see [`validate_repository_url`]).
     pub fn validate(&self) -> crate::Result<()> {
         if self.name.trim().is_empty() {
             return Err(crate::Error::validation("Project name cannot be empty"));
+        }
+
+        // Names are compared exactly, so " app" would pass as unique beside "app"
+        if self.name.trim() != self.name {
+            return Err(crate::Error::validation(
+                "Project name cannot start or end with whitespace",
+            ));
         }
 
         if self.default_branch.trim().is_empty() {
@@ -326,6 +333,8 @@ mod tests {
 
         for (name, url, branch) in [
             (" ", "https://example.com/app.git", "main"),
+            (" app", "https://example.com/app.git", "main"),
+            ("app\n", "https://example.com/app.git", "main"),
             ("app", "https://example.com/app.git", " "),
             ("app", "file:///app.git", "main"),
         ] {
