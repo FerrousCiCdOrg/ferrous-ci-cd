@@ -4,11 +4,13 @@ use crate::domain::entities::{
     agent::{Agent, AgentStatus},
     build::Build,
     pipeline::Pipeline,
+    project::Project,
 };
 use crate::domain::repositories::{
     agent::AgentRepository,
     build::{BuildQueryOptions, BuildRepository, BuildSortField},
     pipeline::PipelineRepository,
+    project::ProjectRepository,
 };
 use crate::domain::value_objects::{
     agent_id::AgentId, build_id::BuildId, build_status::BuildStatus, pipeline_id::PipelineId,
@@ -309,5 +311,80 @@ impl AgentRepository for InMemoryAgentRepository {
     async fn exists(&self, id: &AgentId) -> crate::Result<bool> {
         let agents = self.agents.read().await;
         Ok(agents.contains_key(&id.to_string()))
+    }
+}
+
+/// In-memory project repository
+///
+/// Like the database, it refuses to store two projects with the same name.
+pub struct InMemoryProjectRepository {
+    projects: Arc<RwLock<HashMap<String, Project>>>,
+}
+
+impl Default for InMemoryProjectRepository {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InMemoryProjectRepository {
+    /// Create an empty repository
+    pub fn new() -> Self {
+        Self {
+            projects: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+}
+
+#[async_trait]
+impl ProjectRepository for InMemoryProjectRepository {
+    async fn save(&self, project: &Project) -> crate::Result<()> {
+        let mut projects = self.projects.write().await;
+        if projects
+            .values()
+            .any(|other| other.name() == project.name() && other.id() != project.id())
+        {
+            return Err(crate::Error::conflict(format!(
+                "Project name '{}' is already taken",
+                project.name()
+            )));
+        }
+        projects.insert(project.id().to_string(), project.clone());
+        Ok(())
+    }
+
+    async fn find_by_id(&self, id: &ProjectId) -> crate::Result<Option<Project>> {
+        let projects = self.projects.read().await;
+        Ok(projects.get(&id.to_string()).cloned())
+    }
+
+    async fn find_by_name(&self, name: &str) -> crate::Result<Option<Project>> {
+        let projects = self.projects.read().await;
+        Ok(projects.values().find(|p| p.name() == name).cloned())
+    }
+
+    async fn find_all(&self) -> crate::Result<Vec<Project>> {
+        let projects = self.projects.read().await;
+        Ok(projects.values().cloned().collect())
+    }
+
+    async fn update(&self, project: &Project) -> crate::Result<()> {
+        self.save(project).await
+    }
+
+    async fn delete(&self, id: &ProjectId) -> crate::Result<()> {
+        let mut projects = self.projects.write().await;
+        projects.remove(&id.to_string());
+        Ok(())
+    }
+
+    async fn exists(&self, id: &ProjectId) -> crate::Result<bool> {
+        let projects = self.projects.read().await;
+        Ok(projects.contains_key(&id.to_string()))
+    }
+
+    async fn name_exists(&self, name: &str) -> crate::Result<bool> {
+        let projects = self.projects.read().await;
+        Ok(projects.values().any(|p| p.name() == name))
     }
 }

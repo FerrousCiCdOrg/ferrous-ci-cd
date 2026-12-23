@@ -202,9 +202,43 @@ struct ProjectSettings {
 
 #### Business Rules
 
-1. Project name must not be empty
-2. Repository URL must not be empty
-3. Default branch is required
+1. Project name must not be blank or start or end with whitespace, and must be
+   unique among projects. Names are compared exactly; a project may be renamed to
+   its own name
+2. Repository URL must be allowed (see below)
+3. Default branch must not be blank
+4. An update changes only the given values. All of them are validated before
+   anything is saved
+5. Deleting a project deletes its pipelines and builds, with every repository
+   implementation; a running build does not prevent it. The project itself is
+   deleted last, so a deletion that failed can be repeated
+
+The rules hold for creation and for every update.
+
+#### Repository URL
+
+Every reader of a project sees its repository URL, so the URL must not contain a
+credential. Allowed are:
+
+- `https`, `http`, `ssh` and `git` URLs with a host and a path, and optionally a
+  port
+- the scp-like form `user@host:path`
+
+Rejected are:
+
+- blank URLs, and URLs with whitespace or control characters, also
+  percent-encoded control characters (`%0A`)
+- URLs, hosts, user names and scp-like paths that start with `-`, which Git or
+  SSH could read as an option
+- every other scheme, such as `file`, remote helpers (`ext::`) and local paths
+- a password, and in `https`, `http` and `git` URLs any user name, because it may
+  be a token (`https://<token>@host/path`)
+- queries and fragments, which may contain a token too
+
+Hosts are ASCII names, IPv4 addresses or IPv6 addresses in brackets; an
+internationalized name is given in its `xn--` form. The error message never
+repeats any part of a rejected URL. A secret in the path of a URL cannot be
+recognized.
 
 #### Domain Events
 
@@ -404,13 +438,19 @@ trait BuildRepository: Send + Sync {
 ```rust
 #[async_trait]
 trait ProjectRepository: Send + Sync {
-    async fn save(&self, project: &mut Project) -> Result<()>;
+    async fn save(&self, project: &Project) -> Result<()>;
     async fn find_by_id(&self, id: &ProjectId) -> Result<Option<Project>>;
     async fn find_by_name(&self, name: &str) -> Result<Option<Project>>;
     async fn find_all(&self) -> Result<Vec<Project>>;
+    async fn update(&self, project: &Project) -> Result<()>;
     async fn delete(&self, id: &ProjectId) -> Result<()>;
+    async fn exists(&self, id: &ProjectId) -> Result<bool>;
+    async fn name_exists(&self, name: &str) -> Result<bool>;
 }
 ```
+
+`find_all` promises no order. An implementation refuses to store two projects
+with the same name, which also covers two simultaneous creations.
 
 ### AgentRepository
 
@@ -442,6 +482,14 @@ Provides business logic related to builds.
 - Build scheduling
 - Agent assignment
 - Build execution management
+
+### ProjectService
+
+Provides business logic related to projects.
+
+- Project creation and partial updates, with unique names
+- Deletion of a project with its pipelines and builds
+- Access to the pipelines of a project
 
 ### AgentService
 
