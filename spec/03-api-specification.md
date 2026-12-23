@@ -143,9 +143,10 @@ optional. Unknown fields are rejected.
 ```
 
 **Errors**:
-- `400`: the name or default branch is blank, or the repository URL is not
-  allowed. Among others, a URL with a password or token is rejected; the rules
-  are in [the domain model](02-domain-model.md#repository-url)
+- `400`: the name or default branch is blank, the name starts or ends with
+  whitespace, or the repository URL is not allowed. Among others, a URL with a
+  password or token is rejected; the rules are in
+  [the domain model](02-domain-model.md#repository-url)
 - `409`: another project has the name
 
 #### GET /projects/{project_id}

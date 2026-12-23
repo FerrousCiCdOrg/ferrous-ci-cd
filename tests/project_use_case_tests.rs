@@ -136,7 +136,7 @@ async fn a_rejected_creation_saves_and_publishes_nothing() {
         ..request("app")
     };
 
-    for request in [request("\t"), with_token, blank_branch] {
+    for request in [request("\t"), request(" app"), with_token, blank_branch] {
         let error = use_cases.create(request).await.unwrap_err();
         assert!(matches!(error, Error::Validation(_)), "{error}");
         assert!(!format!("{error:?}").contains("s3cret"));
@@ -175,6 +175,7 @@ async fn an_update_with_one_invalid_value_changes_nothing() {
 
     let invalid = [
         rename(" "),
+        rename("renamed "),
         UpdateProjectRequest {
             default_branch: Some(" ".to_string()),
             ..rename("renamed")

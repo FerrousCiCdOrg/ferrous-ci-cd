@@ -42,10 +42,10 @@ impl ProjectUseCases {
     ///
     /// # Errors
     ///
-    /// [`crate::Error::Validation`] if the name or default branch is blank or
-    /// the repository URL is not allowed, [`crate::Error::Conflict`] if the
-    /// name is taken; nothing is saved then. Repository and event publisher
-    /// errors.
+    /// [`crate::Error::Validation`] if the name or default branch is blank, the
+    /// name starts or ends with whitespace, or the repository URL is not
+    /// allowed, [`crate::Error::Conflict`] if the name is taken; nothing is
+    /// saved then. Repository and event publisher errors.
     pub async fn create(&self, request: CreateProjectRequest) -> Result<ProjectDto> {
         let default_branch = request
             .default_branch
