@@ -9,6 +9,7 @@ pub mod execution;
 pub mod pipeline_definition;
 pub mod pipeline_dsl;
 pub mod repositories;
+pub mod repository_url;
 pub mod services;
 pub mod value_objects;
 
@@ -26,6 +27,8 @@ pub use repositories::{
     project::ProjectRepository, user::UserRepository,
 };
 
-pub use services::{agent::AgentService, build::BuildService, pipeline::PipelineService};
+pub use services::{
+    agent::AgentService, build::BuildService, pipeline::PipelineService, project::ProjectService,
+};
 
 pub use events::{DomainEvent, EventPublisher};

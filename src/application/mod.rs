@@ -8,13 +8,14 @@ use crate::config::Config;
 use crate::domain::events::{EventPublisher, InMemoryEventPublisher};
 use crate::domain::repositories::{
     agent::AgentRepository, build::BuildRepository, pipeline::PipelineRepository,
+    project::ProjectRepository,
 };
 use crate::domain::services::{
-    agent::AgentService, build::BuildService, pipeline::PipelineService,
+    agent::AgentService, build::BuildService, pipeline::PipelineService, project::ProjectService,
 };
 use crate::infrastructure::pipeline_source::TextPipelineParser;
 use std::sync::Arc;
-use use_cases::pipeline::PipelineUseCases;
+use use_cases::{pipeline::PipelineUseCases, project::ProjectUseCases};
 
 /// Application instance
 pub struct Application {
@@ -23,6 +24,7 @@ pub struct Application {
     event_publisher: Arc<dyn EventPublisher>,
     pipeline_service: Arc<PipelineService>,
     pipeline_use_cases: PipelineUseCases,
+    project_use_cases: ProjectUseCases,
     build_service: Arc<BuildService>,
     agent_service: Arc<AgentService>,
 }
@@ -45,8 +47,18 @@ impl Application {
         // For now, we'll return a placeholder
         // This will be properly implemented in the infrastructure layer
 
+        // Shared, so that a project sees its pipelines and builds
+        let pipeline_repo = create_placeholder_pipeline_repo();
+        let build_repo = create_placeholder_build_repo();
+
         let pipeline_service = Arc::new(PipelineService::new(
-            create_placeholder_pipeline_repo(),
+            pipeline_repo.clone(),
+            event_publisher.clone(),
+        ));
+        let project_service = Arc::new(ProjectService::new(
+            create_placeholder_project_repo(),
+            pipeline_repo,
+            build_repo.clone(),
             event_publisher.clone(),
         ));
 
@@ -58,10 +70,8 @@ impl Application {
                 Arc::new(TextPipelineParser),
             ),
             pipeline_service,
-            build_service: Arc::new(BuildService::new(
-                create_placeholder_build_repo(),
-                event_publisher.clone(),
-            )),
+            project_use_cases: ProjectUseCases::new(project_service),
+            build_service: Arc::new(BuildService::new(build_repo, event_publisher.clone())),
             agent_service: Arc::new(AgentService::new(
                 create_placeholder_agent_repo(),
                 event_publisher,
@@ -84,6 +94,11 @@ impl Application {
         &self.pipeline_use_cases
     }
 
+    /// Get the project use cases
+    pub fn project_use_cases(&self) -> &ProjectUseCases {
+        &self.project_use_cases
+    }
+
     /// Get the build service
     pub fn build_service(&self) -> &BuildService {
         &self.build_service
@@ -99,6 +114,11 @@ impl Application {
 fn create_placeholder_pipeline_repo() -> Arc<dyn PipelineRepository> {
     use crate::infrastructure::repositories::in_memory::InMemoryPipelineRepository;
     Arc::new(InMemoryPipelineRepository::new())
+}
+
+fn create_placeholder_project_repo() -> Arc<dyn ProjectRepository> {
+    use crate::infrastructure::repositories::in_memory::InMemoryProjectRepository;
+    Arc::new(InMemoryProjectRepository::new())
 }
 
 fn create_placeholder_build_repo() -> Arc<dyn BuildRepository> {

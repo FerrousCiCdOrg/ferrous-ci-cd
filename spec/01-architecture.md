@@ -110,6 +110,8 @@ This document is the design. For how far the source follows it today (module map
 - `src/domain/build_logs.rs`: The port that reads build logs (not implemented by
   infrastructure yet)
 
+- `src/domain/repository_url.rs`: Which repository URLs a project may have
+
 - `src/domain/repositories/`: Repository Interfaces
   - `pipeline.rs`: Pipeline repository
   - `build.rs`: Build repository
@@ -120,6 +122,7 @@ This document is the design. For how far the source follows it today (module map
 - `src/domain/services/`: Domain Services
   - `pipeline.rs`: Pipeline service
   - `build.rs`: Build service
+  - `project.rs`: Project service
   - `agent.rs`: Agent service
 
 - `src/domain/events.rs`: Domain event definitions

@@ -75,13 +75,16 @@ OK
 
 #### GET /projects
 
-Gets a list of projects.
+Gets a list of projects, oldest first.
 
 **Authentication**: Required
 
 **Query Parameters**:
-- `page` (optional): Page number (default: 1)
-- `limit` (optional): Number of items per page (default: 20)
+- `page` (optional): Page number, starting at 1 (default 1)
+- `limit` (optional): Number of items per page, 1 to 100 (default 20)
+
+A `page` or `limit` out of range is a validation error (`400`). `total` counts
+the projects on all pages; a page past the end is empty.
 
 **レスポンス**:
 ```json
@@ -121,6 +124,10 @@ Creates a new project.
 }
 ```
 
+`description` (default: none), `default_branch` (default: `main`) and
+`visibility` (`public`, `internal` or `private`; default: `private`) are
+optional. Unknown fields are rejected.
+
 **レスポンス**:
 ```json
 {
@@ -134,6 +141,12 @@ Creates a new project.
   "updated_at": "2024-01-01T00:00:00Z"
 }
 ```
+
+**Errors**:
+- `400`: the name or default branch is blank, or the repository URL is not
+  allowed. Among others, a URL with a password or token is rejected; the rules
+  are in [the domain model](02-domain-model.md#repository-url)
+- `409`: another project has the name
 
 #### GET /projects/{project_id}
 
@@ -173,15 +186,38 @@ Updates a project.
 {
   "name": "updated-project-name",
   "description": "Updated description",
+  "repository_url": "https://github.com/user/new-repo.git",
+  "default_branch": "main",
   "visibility": "public"
 }
 ```
 
+Every field is optional, and one that is left out keeps its value. A
+`description` of `null` clears it; for the other fields, `null` is the same as
+leaving them out. Unknown fields are rejected. The settings cannot be changed
+here.
+
+**レスポンス**: the changed project, in the same form as from `POST /projects`.
+
+**Errors**:
+- `400`: as for `POST /projects`, or the ID is malformed
+- `404`: the project does not exist
+- `409`: another project has the new name
+
+Nothing is changed if any value is rejected.
+
 #### DELETE /projects/{project_id}
 
-Deletes a project.
+Deletes a project with all its pipelines and builds.
 
 **Authentication**: Required (Admin)
+
+**Errors**:
+- `400`: the ID is malformed
+- `404`: the project does not exist
+
+If the deletion fails midway, the project still exists and the request can be
+repeated.
 
 ### Pipelines
 
@@ -208,6 +244,10 @@ Gets a list of pipelines for a project, oldest first.
   ]
 }
 ```
+
+**Errors**:
+- `400`: the ID is malformed
+- `404`: the project does not exist
 
 #### POST /projects/{project_id}/pipelines
 
