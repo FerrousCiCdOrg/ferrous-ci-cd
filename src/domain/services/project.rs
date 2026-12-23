@@ -290,7 +290,7 @@ mod tests {
         let result = service.create_project(project("app")).await;
 
         assert!(matches!(result, Err(Error::Repository(_))));
-        assert!(publisher.get_events().await.is_empty());
+        assert_eq!(publisher.get_events().await, [] as [DomainEvent; 0]);
     }
 
     #[tokio::test]
@@ -363,7 +363,7 @@ mod tests {
 
         service.delete_project(&project_id).await.unwrap();
 
-        assert!(publisher.get_events().await.is_empty());
+        assert_eq!(publisher.get_events().await, [] as [DomainEvent; 0]);
     }
 
     #[tokio::test]

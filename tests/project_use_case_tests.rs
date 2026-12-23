@@ -4,6 +4,7 @@
 mod common;
 
 use common::TestFixture;
+use ferrous_ci_cd::application::dto::pipeline::PipelineDto;
 use ferrous_ci_cd::application::dto::project::{
     CreateProjectRequest, ListProjectsQuery, ProjectDto, UpdateProjectRequest,
 };
@@ -116,7 +117,7 @@ async fn a_project_goes_through_its_whole_life() {
     assert!(matches!(old_name, Err(Error::NotFound(_))));
 
     use_cases.delete(&created.id).await.unwrap();
-    assert!(all(&use_cases).await.is_empty());
+    assert_eq!(all(&use_cases).await, [] as [ProjectDto; 0]);
     let again = use_cases.delete(&created.id).await;
     assert!(matches!(again, Err(Error::NotFound(_))));
     // Only the creation is an event.
@@ -142,8 +143,11 @@ async fn a_rejected_creation_saves_and_publishes_nothing() {
         assert!(!format!("{error:?}").contains("s3cret"));
     }
 
-    assert!(all(&use_cases).await.is_empty());
-    assert!(fixture.event_publisher.get_events().await.is_empty());
+    assert_eq!(all(&use_cases).await, [] as [ProjectDto; 0]);
+    assert_eq!(
+        fixture.event_publisher.get_events().await,
+        [] as [DomainEvent; 0]
+    );
 }
 
 #[tokio::test]
@@ -222,7 +226,7 @@ async fn pipelines_are_listed_as_the_pipeline_use_cases_do() {
     let use_cases = use_cases(&fixture);
     let project = use_cases.create(request("app")).await.unwrap();
     let empty = use_cases.list_pipelines(&project.id).await.unwrap();
-    assert!(empty.pipelines.is_empty());
+    assert_eq!(empty.pipelines, [] as [PipelineDto; 0]);
 
     for name in ["lint", "test", "deploy"] {
         add_pipeline(&fixture, &project.id, name).await;

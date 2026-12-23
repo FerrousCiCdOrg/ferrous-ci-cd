@@ -320,7 +320,7 @@ mod tests {
         assert_eq!(second.projects, all.projects[2..]);
 
         let past_the_end = list(Some(u32::MAX), Some(100)).await.unwrap();
-        assert!(past_the_end.projects.is_empty());
+        assert_eq!(past_the_end.projects, [] as [ProjectDto; 0]);
     }
 
     #[tokio::test]
