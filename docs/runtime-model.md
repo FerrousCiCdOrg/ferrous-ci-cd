@@ -57,12 +57,12 @@ All of these are targets, except migrations, which already work this way.
 |---|---|---|
 | Server state | In memory, so it is lost on restart and separate in each replica (`src/application/mod.rs:50-60`, `src/application/mod.rs:113-132`) | PostgreSQL repositories: [#48]. Wiring: [#49] |
 | Schema | Tables exist for users, projects, pipelines, agents, builds, stages, jobs and artifacts (`migrations/postgres/20261116000001_initial_schema.sql`). No code reads or writes them | [#48] |
-| Scheduling | None. Nothing in `src/` moves a pending build to an agent | FOLLOWUP-4 |
-| Double execution | Not prevented. `BuildService` loads, changes and saves without a lock (`src/domain/services/build.rs:170-183`). It is harmless only because nothing runs builds | FOLLOWUP-4 |
-| Heartbeat | `heartbeat` and `cleanup_dead_agents` exist (`src/domain/services/agent.rs:56`, `src/domain/services/agent.rs:124`), but only tests use them | [#53], FOLLOWUP-4 |
+| Scheduling | None. Nothing in `src/` moves a pending build to an agent | [#153] |
+| Double execution | Not prevented. `BuildService` loads, changes and saves without a lock (`src/domain/services/build.rs:170-183`). It is harmless only because nothing runs builds | [#153] |
+| Heartbeat | `heartbeat` and `cleanup_dead_agents` exist (`src/domain/services/agent.rs:56`, `src/domain/services/agent.rs:124`), but only tests use them | [#53], [#153] |
 | Source checkout | None on the server side (`src/infrastructure/git/mod.rs:6`) | [#57] |
 | Artifacts | An entity and a table, but no storage | [#58] |
-| Build logs | A read port with no implementation (`src/domain/build_logs.rs:1-4`) | FOLLOWUP-4 |
+| Build logs | A read port with no implementation (`src/domain/build_logs.rs:1-4`) | [#153] |
 | Redis, RabbitMQ | Listed in `Cargo.toml:58-59`. No code in `src/` uses them | [#129] |
 
 ## 3. Target
@@ -76,7 +76,7 @@ or container. The contract is
 applies to it, and it must never come to depend on anything below.
 
 The two modes share the execution engine: an agent should run a claimed build
-through the same planner and host runner. Two limits then carry over. Commands
+through the same planner and host runner ([#156]). Two limits then carry over. Commands
 run as ordinary processes of the agent's user, **not in a sandbox**, and
 container `image` execution is deferred.
 
@@ -115,7 +115,7 @@ The agent opens every connection, using the server's REST API:
 An agent needs only the server URL, its token and Git credentials. It must not
 need the database URL or JWT secret, although today every `agent` command loads
 the full server config (`src/main.rs:268`). These endpoints and the token are
-not specified yet: FOLLOWUP-3.
+not specified yet: [#152].
 
 ### Scheduling and double execution
 
@@ -202,7 +202,7 @@ change; [#143] decides what happens when publishing them fails.
 - **Why:** one stateful service is easier to run, back up and reason about.
 - **Rejected:** Redis as the queue and RabbitMQ as the queue, since a claim must
   update PostgreSQL anyway. Either can return with an Issue that shows the need.
-- The crates are handled by [#129], and the Compose service by FOLLOWUP-2.
+- The crates are handled by [#129], and the Compose service by [#151].
 
 ### Migrations
 
@@ -296,14 +296,14 @@ server rights over the cluster.
 
 | # | Mismatch | Status | Evidence | Fix |
 |---|---|---|---|---|
-| 1 | `HEALTHCHECK` calls `curl`, which the image lacks | Open | `Dockerfile:37-41`, `Dockerfile:60-61` | FOLLOWUP-1 |
-| 2 | `/health` is not implemented | **Already fixed** | `src/presentation/api/mod.rs:12`. The probes use the same path and port (`k8s/deployment.yaml:63-74`). It always answers `OK`, without checking the database | FOLLOWUP-6 for the database check |
-| 3 | Artifact paths differ: `/app/artifacts` and `/data/artifacts` | Open, but harmless: each setup agrees with its own config | `Dockerfile:47`, `docker-compose.yml:53`, `k8s/deployment.yaml:53`, `k8s/configmap.yaml:19` | FOLLOWUP-2 |
-| 4 | PVC access mode not stated | **Already fixed** in the file: both are `ReadWriteMany`. The model needs no shared workspace, so that PVC should go | `k8s/deployment.yaml:92-93`, `k8s/deployment.yaml:104-105` | FOLLOWUP-2 |
-| 5 | Compose mounts `config.yaml` and `prometheus.yml`, which are not in the repository | Open | `docker-compose.yml:56`, `docker-compose.yml:71` | FOLLOWUP-2 |
+| 1 | `HEALTHCHECK` calls `curl`, which the image lacks | Open | `Dockerfile:37-41`, `Dockerfile:60-61` | [#150] |
+| 2 | `/health` is not implemented | **Already fixed** | `src/presentation/api/mod.rs:12`. The probes use the same path and port (`k8s/deployment.yaml:63-74`). It always answers `OK`, without checking the database | [#155] for the database check |
+| 3 | Artifact paths differ: `/app/artifacts` and `/data/artifacts` | Open, but harmless: each setup agrees with its own config | `Dockerfile:47`, `docker-compose.yml:53`, `k8s/deployment.yaml:53`, `k8s/configmap.yaml:19` | [#151] |
+| 4 | PVC access mode not stated | **Already fixed** in the file: both are `ReadWriteMany`. The model needs no shared workspace, so that PVC should go | `k8s/deployment.yaml:92-93`, `k8s/deployment.yaml:104-105` | [#151] |
+| 5 | Compose mounts `config.yaml` and `prometheus.yml`, which are not in the repository | Open | `docker-compose.yml:56`, `docker-compose.yml:71` | [#151] |
 | 6 | `lapin` is a dependency, but no RabbitMQ is deployed | Covered by [#129]. Not deploying it is correct | `Cargo.toml:59` | [#129] |
-| 7 | No agent workload in `k8s/` | Open. Compose has none either. It must wait for a working `agent start` | No such file in `k8s/`; `docker-compose.yml:3-90` | FOLLOWUP-5 |
-| 8 | The builder is `rust:1.75-slim` | Open. **It cannot build this crate** (see below) | `Dockerfile:4` | FOLLOWUP-1 |
+| 7 | No agent workload in `k8s/` | Open. Compose has none either. It must wait for a working `agent start` | No such file in `k8s/`; `docker-compose.yml:3-90` | [#154] |
+| 8 | The builder is `rust:1.75-slim` | Open. **It cannot build this crate** (see below) | `Dockerfile:4` | [#150] |
 
 **Why Rust 1.75 cannot work.** `Cargo.lock` uses format version 4
 (`Cargo.lock:3`), which needs Cargo 1.78. The locked `sqlx` 0.9.1
@@ -317,18 +317,18 @@ the registry login, before it builds anything ([#145]).
 
 | # | Mismatch | Evidence | Fix |
 |---|---|---|---|
-| 9 | The image cannot build, whatever the Rust version. `.dockerignore` excludes `Cargo.lock`, which the Dockerfile copies. `benches/` is excluded although `Cargo.toml` declares a benchmark. `migrations/` is never copied, although it is embedded at compile time. Once those are fixed, the cached placeholder `main.rs` can still end up in the image, because Cargo compares file times and the copied sources may be older | `.dockerignore:7`, `.dockerignore:17`, `Dockerfile:16`, `Dockerfile:19-29`, `Cargo.toml:112-114`, `src/infrastructure/database/migrations.rs:23-26` | FOLLOWUP-1 |
-| 10 | The README asks for Rust 1.75+ | `README.md:40` | FOLLOWUP-1 |
-| 11 | The server cannot start from either setup. `storage`, `git` and `agents` are required config sections. The ConfigMap has no `git`. Compose sets none of the three, and the missing `config.yaml` is ignored silently | `src/config.rs:18-27`, `src/config.rs:505`, `k8s/configmap.yaml:7-33`, `docker-compose.yml:45-51` | FOLLOWUP-2 |
-| 12 | In Kubernetes the database password is never filled in. `$(DB_PASSWORD)` is used before `DB_PASSWORD` is defined, and Kubernetes expands only earlier variables | `k8s/deployment.yaml:32-38` | FOLLOWUP-2 |
-| 13 | The server creates its cache directory at startup. `/data/cache` has no volume, and the image's user cannot create it under `/data` | `src/config.rs:589`, `k8s/configmap.yaml:21`, `k8s/deployment.yaml:48-55`, `Dockerfile:53` | FOLLOWUP-2 |
-| 14 | Three replicas, scaling from 2 to 10, while all state is in memory. One replica is right until [#48] and [#49] are done | `k8s/deployment.yaml:9`, `k8s/hpa.yaml:11-12` | FOLLOWUP-2 |
-| 15 | Compose runs Redis and makes the server wait for it, but nothing uses it | `docker-compose.yml:23-34`, `docker-compose.yml:60-61` | FOLLOWUP-2 |
-| 16 | The ingress limits uploads to 100 MB, but artifacts may be 500 MB | `k8s/ingress.yaml:10`, `src/config.rs:392-394` | FOLLOWUP-2 |
-| 17 | The README's `docker run` example mounts the Docker socket, which nothing uses and which gives the container control of the host. It also passes no config | `README.md:65-69` | FOLLOWUP-2 |
-| 18 | Port 9090 is published for metrics, but nothing listens on it | `Dockerfile:57`, `docker-compose.yml:44`, `k8s/service.yaml:17-20` | FOLLOWUP-6 |
-| 19 | `server --host` and `--port` are ignored; only the config counts | `src/main.rs:35-43`, `src/main.rs:272-274` | FOLLOWUP-6 |
-| 20 | The server has no shutdown handling, although it logs "shut down gracefully". As the container's main process it ignores `SIGTERM`, so it is killed after the grace period | `src/main.rs:352-354`, `Dockerfile:68` | FOLLOWUP-6 |
+| 9 | The image cannot build, whatever the Rust version. `.dockerignore` excludes `Cargo.lock`, which the Dockerfile copies. `benches/` is excluded although `Cargo.toml` declares a benchmark. `migrations/` is never copied, although it is embedded at compile time. Once those are fixed, the cached placeholder `main.rs` can still end up in the image, because Cargo compares file times and the copied sources may be older | `.dockerignore:7`, `.dockerignore:17`, `Dockerfile:16`, `Dockerfile:19-29`, `Cargo.toml:112-114`, `src/infrastructure/database/migrations.rs:23-26` | [#150] |
+| 10 | The README asks for Rust 1.75+ | `README.md:40` | [#150] |
+| 11 | The server cannot start from either setup. `storage`, `git` and `agents` are required config sections. The ConfigMap has no `git`. Compose sets none of the three, and the missing `config.yaml` is ignored silently | `src/config.rs:18-27`, `src/config.rs:505`, `k8s/configmap.yaml:7-33`, `docker-compose.yml:45-51` | [#151] |
+| 12 | In Kubernetes the database password is never filled in. `$(DB_PASSWORD)` is used before `DB_PASSWORD` is defined, and Kubernetes expands only earlier variables | `k8s/deployment.yaml:32-38` | [#151] |
+| 13 | The server creates its cache directory at startup. `/data/cache` has no volume, and the image's user cannot create it under `/data` | `src/config.rs:589`, `k8s/configmap.yaml:21`, `k8s/deployment.yaml:48-55`, `Dockerfile:53` | [#151] |
+| 14 | Three replicas, scaling from 2 to 10, while all state is in memory. One replica is right until [#48] and [#49] are done | `k8s/deployment.yaml:9`, `k8s/hpa.yaml:11-12` | [#151] |
+| 15 | Compose runs Redis and makes the server wait for it, but nothing uses it | `docker-compose.yml:23-34`, `docker-compose.yml:60-61` | [#151] |
+| 16 | The ingress limits uploads to 100 MB, but artifacts may be 500 MB | `k8s/ingress.yaml:10`, `src/config.rs:392-394` | [#151] |
+| 17 | The README's `docker run` example mounts the Docker socket, which nothing uses and which gives the container control of the host. It also passes no config | `README.md:65-69` | [#151] |
+| 18 | Port 9090 is published for metrics, but nothing listens on it | `Dockerfile:57`, `docker-compose.yml:44`, `k8s/service.yaml:17-20` | [#155] |
+| 19 | `server --host` and `--port` are ignored; only the config counts | `src/main.rs:35-43`, `src/main.rs:272-274` | [#155] |
+| 20 | The server has no shutdown handling, although it logs "shut down gracefully". As the container's main process it ignores `SIGTERM`, so it is killed after the grace period | `src/main.rs:352-354`, `Dockerfile:68` | [#155] |
 
 Rows 9 and 11 to 13 come from reading the files. No image was built and no
 cluster was used.
@@ -337,16 +337,16 @@ cluster was used.
 
 | Follow-up | Scope | Depends on |
 |---|---|---|
-| FOLLOWUP-1 | Make the Docker image build and pass its health check | — |
-| FOLLOWUP-2 | Make Compose and `k8s/` start today's server | FOLLOWUP-1 |
-| FOLLOWUP-3 | Specify the agent protocol, and align the spec with this document | — |
-| FOLLOWUP-4 | Atomic build claim, lost-agent handling and build log storage | [#48], [#49], FOLLOWUP-3 |
-| FOLLOWUP-5 | Agent workloads for Compose and `k8s/` | [#55], FOLLOWUP-2, FOLLOWUP-4 |
-| FOLLOWUP-6 | Server process: flags, shutdown, readiness and metrics | — |
+| [#150] | Make the Docker image build and pass its health check | — |
+| [#151] | Make Compose and `k8s/` start today's server | [#150] |
+| [#152] | Specify the agent protocol, and align the spec with this document | — |
+| [#153] | Atomic build claim, lost-agent handling and build log storage | [#48], [#49], [#152] |
+| [#154] | Agent workloads for Compose and `k8s/` | [#55], [#151], [#153] |
+| [#155] | Server process: flags, shutdown, readiness and metrics | — |
 
 ## 6. Where the spec disagrees
 
-This document records the newer decision. FOLLOWUP-3 updates the spec.
+This document records the newer decision. [#152] updates the spec.
 
 | Spec | Says | This document |
 |---|---|---|
@@ -370,3 +370,10 @@ This document records the newer decision. FOLLOWUP-3 updates the spec.
 [#129]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/129
 [#143]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/143
 [#145]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/145
+[#150]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/150
+[#151]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/151
+[#152]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/152
+[#153]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/153
+[#154]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/154
+[#155]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/155
+[#156]: https://github.com/FerrousCiCdOrg/ferrous-ci-cd/issues/156
