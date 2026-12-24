@@ -28,6 +28,8 @@ Describes the pipeline intermediate representation, the front-ends that lower in
 ### 8. [Local Execution Contract](./08-local-execution.md)
 Execution plan and DAG semantics, Run/Job/Step lifecycle, versioned result, event and error documents, execution policy, and the local/remote parity contract for running pipelines without a server.
 
+For how the server and agents are deployed, see the [runtime model](../docs/runtime-model.md).
+
 ## Design Principles
 
 Ferrous CI/CD is built on the following design principles:
