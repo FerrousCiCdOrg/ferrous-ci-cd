@@ -365,6 +365,7 @@ Ferrous CI/CD follows Domain-Driven Design (DDD) principles:
 ```
 
 For what each module under `src/` holds and how far it is implemented today, see the [Architecture map](docs/architecture-map.md).
+For which process runs where, today and in the planned server mode, see the [Runtime model](docs/runtime-model.md).
 
 ### Core Domain Concepts
 

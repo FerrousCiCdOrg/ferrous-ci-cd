@@ -26,6 +26,8 @@ The short version:
   [section 2](#2-implementation-status) to see what works and which Issue
   owns what is missing.
 
+For which process runs where, see the [runtime model](runtime-model.md).
+
 Contents:
 
 1. [Source tree map](#1-source-tree-map)
