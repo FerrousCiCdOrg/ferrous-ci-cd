@@ -123,7 +123,8 @@ Agents pull work, so no component has to pick an agent. The replica that
 receives a claim runs one transaction:
 
 ```sql
--- Sketch, not existing code. The same transaction checks the agent's capacity.
+-- Sketch, not existing code. The same transaction first locks the agent's row
+-- and checks that the agent is alive and has free capacity.
 UPDATE builds SET status = 'running', agent_id = $1, started_at = now()
 WHERE id = (
     SELECT id FROM builds WHERE status = 'pending'
@@ -136,14 +137,23 @@ RETURNING *;
 Two replicas can run this at the same moment and never get the same build. The
 number of replicas therefore does not matter.
 
-The claim alone does not cover an agent that loses its connection. Three more
+The claim alone does not cover crashes, lost connections or stale writes. These
 rules do:
 
 | Situation | Rule |
 |---|---|
 | Agent silent for longer than `agents.agent_timeout` (120 s by default) | Any replica marks its running builds as failed ("agent lost"). They are **not** requeued. The update is conditional, so several replicas may do it safely |
 | Agent cannot reach the server | It stops its builds before `agent_timeout` expires |
+| Agent process restarts before `agent_timeout` | When it registers again, the server marks the builds it still held as failed. Otherwise its new heartbeats would keep them running forever |
+| Claim succeeds, but the reply is lost | The agent repeats the claim with the same request ID and gets the same build back |
 | Late report for a build that is finished, or that belongs to another agent | The server rejects it |
+| Any other change to a build | The update must check the current status in the database. Today's load, change and save could write an old `pending` back over a claim, and the build would run twice |
+
+All timeouts use the database clock, so clock differences between replicas do not
+matter. The agent counts from the moment it sent its last acknowledged heartbeat,
+and leaves enough time to stop its commands. An agent that is killed or suspended
+cannot stop them, so commands may outlive a failed build. The server still never
+starts that build again.
 
 Failing a lost build instead of requeuing it is deliberate. Its commands may
 already have deployed something. It also matches the domain model, where a
@@ -156,10 +166,10 @@ A user can trigger a new build.
   a whole plan, so jobs need no file transfer between machines. "Distributed"
   therefore means many builds across many agents.
 - **The cost:** one large build cannot spread over several agents.
-- **Rejected:** claiming single jobs, which needs a job repository, a
-  server-side job graph and workspace transfer. Leader election, which adds a
-  failure mode that a row lock avoids. A separate queue, which can disagree with
-  the database about a build's state.
+- **Rejected:** claiming single jobs, which needs a server-side job graph and
+  workspace transfer. Leader election, which adds a failure mode that a row lock
+  avoids. A separate queue, which can disagree with the database about a build's
+  state.
 
 SQLite has no `SKIP LOCKED`. It stays limited to one server process, for
 development.
@@ -250,8 +260,8 @@ flowchart LR
   subgraph cluster["Kubernetes cluster"]
     svc["Ingress and Service"]
     subgraph servers["Deployment: ferrous-server"]
-      s1["server pod 1"]
-      s2["server pod N"]
+      s1["server pod 1<br/>API, build claims, cleanup, migrations"]
+      s2["server pod N<br/>same roles"]
     end
     subgraph agents["Deployment: ferrous-agent"]
       a1["agent pod 1<br/>own workspace (emptyDir)"]
@@ -307,7 +317,7 @@ the registry login, before it builds anything ([#145]).
 
 | # | Mismatch | Evidence | Fix |
 |---|---|---|---|
-| 9 | The image cannot build, whatever the Rust version. `.dockerignore` excludes `Cargo.lock`, which the Dockerfile copies. `benches/` is excluded although `Cargo.toml` declares a benchmark. `migrations/` is never copied, although it is embedded at compile time | `.dockerignore:7`, `.dockerignore:17`, `Dockerfile:16`, `Dockerfile:26`, `Cargo.toml:112-114`, `src/infrastructure/database/migrations.rs:23-26` | FOLLOWUP-1 |
+| 9 | The image cannot build, whatever the Rust version. `.dockerignore` excludes `Cargo.lock`, which the Dockerfile copies. `benches/` is excluded although `Cargo.toml` declares a benchmark. `migrations/` is never copied, although it is embedded at compile time. Once those are fixed, the cached placeholder `main.rs` can still end up in the image, because Cargo compares file times and the copied sources may be older | `.dockerignore:7`, `.dockerignore:17`, `Dockerfile:16`, `Dockerfile:19-29`, `Cargo.toml:112-114`, `src/infrastructure/database/migrations.rs:23-26` | FOLLOWUP-1 |
 | 10 | The README asks for Rust 1.75+ | `README.md:40` | FOLLOWUP-1 |
 | 11 | The server cannot start from either setup. `storage`, `git` and `agents` are required config sections. The ConfigMap has no `git`. Compose sets none of the three, and the missing `config.yaml` is ignored silently | `src/config.rs:18-27`, `src/config.rs:505`, `k8s/configmap.yaml:7-33`, `docker-compose.yml:45-51` | FOLLOWUP-2 |
 | 12 | In Kubernetes the database password is never filled in. `$(DB_PASSWORD)` is used before `DB_PASSWORD` is defined, and Kubernetes expands only earlier variables | `k8s/deployment.yaml:32-38` | FOLLOWUP-2 |
@@ -342,7 +352,7 @@ This document records the newer decision. FOLLOWUP-3 updates the spec.
 |---|---|---|
 | `spec/01-architecture.md:417-429` | Standalone mode has agents inside the server | A separate agent process |
 | `spec/01-architecture.md:477-478` | Kubernetes agents are a DaemonSet or Jobs | A Deployment |
-| `spec/01-architecture.md:297`, `spec/01-architecture.md:485`, `spec/01-architecture.md:548-557` | Redis for caching, and Redis or RabbitMQ as the queue | Neither |
+| `spec/01-architecture.md:255`, `spec/01-architecture.md:297`, `spec/01-architecture.md:485`, `spec/01-architecture.md:548-557`, `spec/01-architecture.md:640` | Redis for caching, and Redis or RabbitMQ as the queue | Neither |
 | `spec/05-events.md:332`, `spec/05-events.md:376`, `spec/06-packages.md:400-428` | A message queue is planned for events and tasks | Not planned |
 | `spec/01-architecture.md:515`, `spec/02-domain-model.md:288-289` | Jobs are assigned to agents, and capacity counts jobs | Builds are claimed, and capacity counts builds |
 | `spec/03-api-specification.md:499-546` | Agent endpoints for administrators only | Also register, heartbeat, claim and report |
